@@ -1,0 +1,12 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+# Separate mock backends, never connected to real DSH or credentials.
+:8081 {
+	respond "backend=web host={http.request.hostport} uri={uri}" 200
+}
+:8082 {
+	respond "backend=agent host={http.request.hostport} uri={uri}" 200
+}

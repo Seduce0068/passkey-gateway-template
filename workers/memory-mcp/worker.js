@@ -1,0 +1,387 @@
+// memory-mcp: 標準 memory MCP（9 ツール）を Durable Object で提供する。
+// 認証: Authorization: Bearer <MEMORY_TOKEN>
+const TOKEN_HEADER = "Authorization";
+
+function timingSafeEqualStr(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (!sa || !sb || sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
+}
+
+const TOOLS = [
+  {
+    name: "create_entities",
+    description: "Create multiple new entities in the knowledge graph",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entities: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              entityType: { type: "string" },
+              observations: { type: "array", items: { type: "string" } },
+            },
+            required: ["name", "entityType", "observations"],
+          },
+        },
+      },
+      required: ["entities"],
+    },
+  },
+  {
+    name: "create_relations",
+    description: "Create multiple new relations between entities",
+    inputSchema: {
+      type: "object",
+      properties: {
+        relations: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              from: { type: "string" },
+              to: { type: "string" },
+              relationType: { type: "string" },
+            },
+            required: ["from", "to", "relationType"],
+          },
+        },
+      },
+      required: ["relations"],
+    },
+  },
+  {
+    name: "add_observations",
+    description: "Add new observations to existing entities",
+    inputSchema: {
+      type: "object",
+      properties: {
+        observations: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              entityName: { type: "string" },
+              contents: { type: "array", items: { type: "string" } },
+            },
+            required: ["entityName", "contents"],
+          },
+        },
+      },
+      required: ["observations"],
+    },
+  },
+  {
+    name: "delete_entities",
+    description: "Delete entities and their relations",
+    inputSchema: {
+      type: "object",
+      properties: { entityNames: { type: "array", items: { type: "string" } } },
+      required: ["entityNames"],
+    },
+  },
+  {
+    name: "delete_observations",
+    description: "Delete specific observations from entities",
+    inputSchema: {
+      type: "object",
+      properties: {
+        deletions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              entityName: { type: "string" },
+              observations: { type: "array", items: { type: "string" } },
+            },
+            required: ["entityName", "observations"],
+          },
+        },
+      },
+      required: ["deletions"],
+    },
+  },
+  {
+    name: "delete_relations",
+    description: "Delete specific relations",
+    inputSchema: {
+      type: "object",
+      properties: {
+        relations: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              from: { type: "string" },
+              to: { type: "string" },
+              relationType: { type: "string" },
+            },
+            required: ["from", "to", "relationType"],
+          },
+        },
+      },
+      required: ["relations"],
+    },
+  },
+  {
+    name: "read_graph",
+    description: "Read the entire knowledge graph",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "search_nodes",
+    description: "Search for nodes by query",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "open_nodes",
+    description: "Open specific nodes by name",
+    inputSchema: {
+      type: "object",
+      properties: { names: { type: "array", items: { type: "string" } } },
+      required: ["names"],
+    },
+  },
+];
+
+function emptyGraph() {
+  return { entities: [], relations: [] };
+}
+
+function applyOp(graph, op, args) {
+  const g = graph;
+  const entities = g.entities;
+  const relations = g.relations;
+
+  const find = (name) => entities.find((e) => e.name === name);
+
+  switch (op) {
+    case "create_entities": {
+      const created = [];
+      for (const e of args.entities || []) {
+        const cur = find(e.name);
+        if (cur) {
+          for (const o of e.observations || []) if (!cur.observations.includes(o)) cur.observations.push(o);
+        } else {
+          entities.push({ name: e.name, entityType: e.entityType, observations: [...(e.observations || [])] });
+          created.push(e.name);
+        }
+      }
+      return { created, total: entities.length };
+    }
+    case "create_relations": {
+      const added = [];
+      for (const r of args.relations || []) {
+        const exists = relations.some((x) => x.from === r.from && x.to === r.to && x.relationType === r.relationType);
+        if (!exists) {
+          relations.push({ from: r.from, to: r.to, relationType: r.relationType });
+          added.push(`${r.from}->${r.to}`);
+        }
+      }
+      return { added };
+    }
+    case "add_observations": {
+      const added = [];
+      const missing = [];
+      for (const o of args.observations || []) {
+        const e = find(o.entityName);
+        if (!e) {
+          missing.push(o.entityName);
+          continue;
+        }
+        for (const c of o.contents || []) {
+          if (!e.observations.includes(c)) {
+            e.observations.push(c);
+            added.push({ entityName: o.entityName, content: c });
+          }
+        }
+      }
+      return { added, missing };
+    }
+    case "delete_entities": {
+      const names = new Set(args.entityNames || []);
+      g.entities = entities.filter((e) => !names.has(e.name));
+      g.relations = relations.filter((r) => !names.has(r.from) && !names.has(r.to));
+      return { deleted: [...names] };
+    }
+    case "delete_observations": {
+      const removed = [];
+      for (const d of args.deletions || []) {
+        const e = find(d.entityName);
+        if (!e) continue;
+        const drop = new Set(d.observations || []);
+        e.observations = e.observations.filter((o) => !drop.has(o));
+        removed.push({ entityName: d.entityName, count: drop.size });
+      }
+      return { removed };
+    }
+    case "delete_relations": {
+      let count = 0;
+      for (const r of args.relations || []) {
+        const before = g.relations.length;
+        g.relations = g.relations.filter(
+          (x) => !(x.from === r.from && x.to === r.to && x.relationType === r.relationType),
+        );
+        count += before - g.relations.length;
+      }
+      return { deleted: count };
+    }
+    case "read_graph":
+      return g;
+    case "search_nodes": {
+      const q = String(args.query || "").toLowerCase();
+      const matched = g.entities.filter(
+        (e) =>
+          e.name.toLowerCase().includes(q) ||
+          String(e.entityType).toLowerCase().includes(q) ||
+          e.observations.some((o) => String(o).toLowerCase().includes(q)),
+      );
+      const names = new Set(matched.map((e) => e.name));
+      return {
+        entities: matched,
+        relations: g.relations.filter((r) => names.has(r.from) && names.has(r.to)),
+      };
+    }
+    case "open_nodes": {
+      const names = new Set(args.names || []);
+      return {
+        entities: g.entities.filter((e) => names.has(e.name)),
+        relations: g.relations.filter((r) => names.has(r.from) && names.has(r.to)),
+      };
+    }
+    default:
+      throw new Error(`unknown op: ${op}`);
+  }
+}
+
+export class MemoryStore {
+  constructor(state) {
+    this.state = state;
+  }
+  async fetch(request) {
+    const body = await request.json();
+    let graph = (await this.state.storage.get("graph")) || emptyGraph();
+    const result = applyOp(graph, body.op, body.args || {});
+    await this.state.storage.put("graph", graph);
+    return Response.json({ ok: true, result });
+  }
+}
+
+export class RateLimiter {
+  constructor(state) {
+    this.state = state;
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit") || 120);
+    const windowMs = Number(url.searchParams.get("window") || 10000);
+    const now = Date.now();
+    let rec = await this.state.storage.get("rec");
+    if (!rec || now - rec.start >= windowMs) rec = { start: now, count: 0 };
+    rec.count += 1;
+    await this.state.storage.put("rec", rec);
+    return Response.json({ allowed: rec.count <= limit });
+  }
+}
+
+async function checkRate(env, ip) {
+  try {
+    const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(ip));
+    const res = await stub.fetch("https://rate/check?limit=120&window=10000");
+    return (await res.json()).allowed;
+  } catch {
+    return true;
+  }
+}
+
+function jsonRpc(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function jsonRpcError(id, code, message) {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+}
+
+function textResult(payload, isError = false) {
+  return { content: [{ type: "text", text: JSON.stringify(payload) }], ...(isError ? { isError: true } : {}) };
+}
+
+async function handle(message, env) {
+  const { id, method, params } = message;
+  if (method === "initialize") {
+    return jsonRpc(id, {
+      protocolVersion: params?.protocolVersion || "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "memory-mcp", version: "1.0.0" },
+    });
+  }
+  if (method === "notifications/initialized") return null;
+  if (method === "ping") return jsonRpc(id, {});
+  if (method === "tools/list") return jsonRpc(id, { tools: TOOLS });
+  if (method === "tools/call") {
+    const name = params?.name;
+    const args = params?.arguments || {};
+    if (!TOOLS.some((t) => t.name === name)) {
+      return jsonRpcError(id, -32601, `unknown tool: ${name}`);
+    }
+    try {
+      const stub = env.MEMORY.get(env.MEMORY.idFromName("graph"));
+      const res = await stub.fetch("https://memory/op", {
+        method: "POST",
+        body: JSON.stringify({ op: name, args }),
+      });
+      const data = await res.json();
+      return jsonRpc(id, textResult(data.result));
+    } catch (e) {
+      return jsonRpc(id, textResult({ error: String(e) }, true));
+    }
+  }
+  return jsonRpcError(id, -32601, `unknown method: ${method}`);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    if (!(await checkRate(env, ip))) {
+      return new Response(JSON.stringify({ error: "too many requests" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "10" },
+      });
+    }
+
+    const auth = request.headers.get(TOKEN_HEADER) || "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!env.MEMORY_TOKEN || !timingSafeEqualStr(token, env.MEMORY_TOKEN)) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" },
+      });
+    }
+
+    const body = await request.json();
+    const messages = Array.isArray(body) ? body : [body];
+    const out = [];
+    for (const m of messages) {
+      const res = await handle(m, env);
+      if (res) out.push(res);
+    }
+    if (out.length === 0) return new Response(null, { status: 202 });
+    return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]), {
+      headers: { "Content-Type": "application/json" },
+    });
+  },
+};

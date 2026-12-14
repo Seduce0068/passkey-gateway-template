@@ -1,0 +1,46 @@
+# 登録用インスタンス（S1 第3段階）
+# 新規の Pocket ID データだけを使い、既存の試験DB・DSH・Serve(443) には触れない。
+# 実パスキーの登録は本人がブラウザで行う。指紋/PINは私が受け取らない。
+name: dsh-passkey-register
+
+services:
+  pocket-id-register:
+    image: ghcr.io/pocket-id/pocket-id:v2.19.3@sha256:189e03bb73bb86d7108fe81cbe2237c408cff2176b14cd7a39cc12a2ee8b2762
+    pull_policy: never
+    container_name: dsh-passkey-register-pocket-id
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 256m
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+    network_mode: host
+    entrypoint: ["/app/pocket-id"]
+    env_file: ["./pocket-id.env"]
+    environment:
+      APP_URL: https://${ID_HOST:?}
+      HOST: 127.0.0.1
+      PORT: "14111"
+      ACTORS_HOST: 127.0.0.1
+      ACTORS_PORT: "1414"
+      # Caddy（loopback）だけを信頼し、X-Forwarded-For から実 IP を取る。
+      TRUST_PROXY: "127.0.0.1"
+      UI_CONFIG_DISABLED: "true"
+      ALLOW_USER_SIGNUPS: disabled
+      WEBAUTHN_USER_VERIFICATION: required
+      WEBAUTHN_ALLOW_SYNCED_PASSKEYS: "true"
+      ALLOW_INSECURE_CALLBACK_URLS: "false"
+      EMAIL_ONE_TIME_ACCESS_AS_UNAUTHENTICATED_ENABLED: "false"
+      ANALYTICS_DISABLED: "true"
+      VERSION_CHECK_DISABLED: "true"
+      ICON_LIBRARY_URL: disabled
+      LOG_QUERY_ARGS: "false"
+      # 監査ログは 1 年保持（単一ユーザー・低頻度のため容量影響は軽微）
+      AUDIT_LOG_RETENTION_DAYS: "365"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind: {create_host_path: false}

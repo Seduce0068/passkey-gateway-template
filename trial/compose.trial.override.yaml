@@ -1,0 +1,28 @@
+# 試験用オーバーライド。ゲートはホストネットワークで loopback のみ待受。
+services:
+  caddy:
+    network_mode: host
+    restart: unless-stopped
+    ports: []
+    volumes:
+      - ./caddy/Caddyfile.gate:/etc/caddy/Caddyfile:ro
+      - ./caddy/dsh-token.txt:/etc/caddy/dsh-token.txt:ro
+      - ${ARCH_TIER0_DIR:-${HOME}/.agents/docs/architecture}:/srv/arch/tier0:ro
+      - ${ARCH_TIER1_DIR:-${HOME}/agent-hub/architecture}:/srv/arch/tier1:ro
+    env_file:
+      - ./caddy/caddy.env
+  oauth2-proxy-agent:
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+  oauth2-proxy-code:
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./oauth2-proxy/allowed-users-code.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+  oauth2-proxy-ha:
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro

@@ -1,0 +1,76 @@
+# DESIGN DRAFT ONLY. Not deploy-ready; see docs/cutover.md for blocking decisions.
+# Required env: PUBLIC_HOST, LAN_IP, TAIL_IP, TLS_CERT_FILE, TLS_KEY_FILE,
+# OIDC_GATE_ADDRESS, POCKET_ID_ADDRESS, DSH_WEB_UPSTREAM, DSH_AGENT_UPSTREAM.
+# Deliberately no defaults that could connect this draft to the current DSH.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+import /etc/caddy/dsh-routes.caddy
+
+(app-gate) {
+	route {
+	@wrong_host not host {$PUBLIC_HOST}
+	respond @wrong_host "invalid host" 400
+
+	handle /oauth2/* {
+		reverse_proxy {$OIDC_GATE_ADDRESS} {
+			# Both ingress routes are HTTPS-only to browsers. The loopback hop is HTTP.
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {$PUBLIC_HOST}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+	handle {
+		route {
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Email
+			forward_auth {$OIDC_GATE_ADDRESS} {
+				uri /oauth2/auth
+				header_up X-Real-IP {remote_host}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {$PUBLIC_HOST}
+				@unauthorized status 401
+				handle_response @unauthorized {
+					# Fixed HTTPS origin; no attacker-controlled Host/query is reflected.
+					# Authenticate a clean URL first; then reopen the DSH token URL.
+					# This intentionally does NOT send a DSH launch token into OIDC state.
+					redir * /oauth2/sign_in?rd=https://{$PUBLIC_HOST}/agent/ 302
+				}
+			}
+			# Authenticate BEFORE /agent prefix stripping.
+			import dsh-routes
+		}
+	}
+	}
+}
+
+# SAME-HOST IdP OPTION ONLY. A separate IdP hostname is safer and still undecided.
+# Cookies are not isolated by port. Do not register passkeys until this is decided.
+https://{$PUBLIC_HOST}:8443 {
+	bind {$LAN_IP} {$TAIL_IP}
+	tls {$TLS_CERT_FILE} {$TLS_KEY_FILE}
+	reverse_proxy {$POCKET_ID_ADDRESS}
+}
+
+# LAN HTTPS frontend; certificate lifecycle and cookie isolation remain blockers.
+https://{$PUBLIC_HOST} {
+	bind {$LAN_IP}
+	tls {$TLS_CERT_FILE} {$TLS_KEY_FILE}
+	import app-gate
+}
+
+# Intended Serve mapping is ONE root / -> this listener, with old /agent removed.
+# Port 11880 avoids taking the existing, unrelated LAN :8080 listener.
+http://127.0.0.1:11880 {
+	import app-gate
+}
+
+# Unresolved before any application cutover:
+# - DSH's signed cookies on HTTP backends are not automatically Secure.
+# - IdP/application cookies need isolation or tested filtering, not port separation.
+# - Separate DSH homes may sign the same-named cookie differently under this origin.
+# - Real OIDC callback, passkeys, streaming/WS reconnections and LAN DNS/TLS untested.
+# - Certificate renewal/reload and precise, independent rollback must be approved.

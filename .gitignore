@@ -1,0 +1,26 @@
+# 実値・生成物は共有しない
+*.env
+!*.env.example
+!site.env.example
+data/
+.tmp/
+*.log
+docs/verification-log.txt
+
+# DSH launch token (secret)
+trial/caddy/dsh-token.txt
+
+# 大きな設定スナップショット・退避
+backup/
+attic/
+
+# Tailscale の状態ディレクトリ（退役済み・root 所有）
+node-a/
+
+# 起動 URL（トークンを含む）
+inbox/
+
+# 許可ユーザー一覧（メールアドレスを含む）
+trial/oauth2-proxy/allowed-users-code.txt
+trial/oauth2-proxy/allowed-users.staging.local.txt
+trial/caddy/*.bak*

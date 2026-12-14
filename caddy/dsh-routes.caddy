@@ -1,0 +1,15 @@
+# Shared route fragment. Import ONLY after successful authentication.
+(dsh-routes) {
+	# Redirect preserves the query (including the DSH launch token).
+	@agent_no_slash path /agent
+	redir @agent_no_slash /agent/?{query} 308
+
+	# DSH :3081 is mounted at /, so strip /agent before proxying.
+	# /agentx must NOT match this route.
+	handle_path /agent/* {
+		reverse_proxy {$DSH_AGENT_UPSTREAM}
+	}
+	handle {
+		reverse_proxy {$DSH_WEB_UPSTREAM}
+	}
+}

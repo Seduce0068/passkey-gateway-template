@@ -1,0 +1,735 @@
+import { webcrypto } from "node:crypto";
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "./worker.js";
+
+function allowAllLimiter() {
+  return {
+    idFromName: (name) => name,
+    get: () => ({
+      fetch: async () => Response.json({ allowed: true }),
+    }),
+  };
+}
+
+function makeEnv(overrides = {}) {
+  return {
+    UPSTREAM_URL: "http://127.0.0.1:18790/mcp",
+    UPSTREAM_HEADERS: JSON.stringify({ "X-Bridge-Token": "bridge-test-tok" }),
+    ALLOWED_TOOLS: JSON.stringify(["pc.system_status", "pc.dsh_run_status"]),
+    APPROVAL_CODE: "approve-123",
+    TOKEN_SECRET: "unit-test-hmac-secret-0123456789",
+    RATE_LIMITER: allowAllLimiter(),
+    ...overrides,
+  };
+}
+
+async function signTestToken(secret, payload) {
+  const enc = new TextEncoder();
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = Buffer.from(await crypto.subtle.sign("HMAC", key, enc.encode(body))).toString("base64url");
+  return `${body}.${sig}`;
+}
+
+async function generateEs256KeyPair(kid = "vm-key-1", sub = "gemini-task-vm") {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const pubJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  return {
+    privateKey: pair.privateKey,
+    publicJwk: { ...pubJwk, kid, sub },
+  };
+}
+
+async function signEs256Jwt(privateKey, header, payload) {
+  const enc = new TextEncoder();
+  const hdr = Buffer.from(JSON.stringify(header)).toString("base64url");
+  const pay = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, enc.encode(`${hdr}.${pay}`));
+  return `${hdr}.${pay}.${Buffer.from(sig).toString("base64url")}`;
+}
+
+async function issueTokens(env, redirectUri = "https://client.example/cb") {
+  const verifier = "test-pkce-verifier-0123456789abcdef";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+
+  const authForm = new FormData();
+  authForm.set("approval", env.APPROVAL_CODE);
+  authForm.set("response_type", "code");
+  authForm.set("client_id", "mcp-client-1");
+  authForm.set("redirect_uri", redirectUri);
+  authForm.set("code_challenge", challenge);
+
+  const authRes = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: authForm }),
+    env,
+  );
+  assert.equal(authRes.status, 302);
+  const code = new URL(authRes.headers.get("location")).searchParams.get("code");
+  assert.ok(code);
+
+  const tokForm = new FormData();
+  tokForm.set("grant_type", "authorization_code");
+  tokForm.set("code", code);
+  tokForm.set("client_id", "mcp-client-1");
+  tokForm.set("redirect_uri", redirectUri);
+  tokForm.set("code_verifier", verifier);
+
+  const tokRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: tokForm }),
+    env,
+  );
+  assert.equal(tokRes.status, 200);
+  return tokRes.json();
+}
+
+test("default access_token TTL is 24h and refresh_token returns a sliding refresh_token", async () => {
+  const env = makeEnv();
+  const initial = await issueTokens(env);
+  assert.equal(initial.expires_in, 86400);
+  assert.ok(initial.refresh_token);
+
+  const refForm = new FormData();
+  refForm.set("grant_type", "refresh_token");
+  refForm.set("refresh_token", initial.refresh_token);
+
+  const refRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: refForm }),
+    env,
+  );
+  assert.equal(refRes.status, 200);
+  const refreshed = await refRes.json();
+  assert.equal(refreshed.expires_in, 86400);
+  assert.ok(refreshed.access_token);
+  assert.ok(refreshed.refresh_token);
+});
+
+test("invalid bearer token returns 401 with RFC 6750 error=invalid_token", async () => {
+  const env = makeEnv();
+  const res = await worker.fetch(
+    new Request("https://gw.example/mcp", {
+      method: "POST",
+      headers: { Authorization: "Bearer expired.invalid", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }),
+    env,
+  );
+  assert.equal(res.status, 401);
+  const www = res.headers.get("www-authenticate") || "";
+  assert.match(www, /error="invalid_token"/);
+  assert.match(www, /resource_metadata=/);
+});
+
+test("idempotent MCP discovery retries transient upstream 502 and succeeds", async () => {
+  const env = makeEnv();
+  const { access_token } = await issueTokens(env);
+
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  let cancelledCount = 0;
+  let sawAbortSignal = false;
+  globalThis.fetch = async (_url, init) => {
+    calls += 1;
+    if (init?.signal instanceof AbortSignal) sawAbortSignal = true;
+    if (calls === 1) {
+      const resp = new Response("Bad Gateway", { status: 502 });
+      const origCancel = resp.body.cancel.bind(resp.body);
+      resp.body.cancel = async (...args) => {
+        cancelledCount += 1;
+        return origCancel(...args);
+      };
+      return resp;
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { tools: [{ name: "pc.system_status" }, { name: "blocked.tool" }] },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  try {
+    const res = await worker.fetch(
+      new Request("https://gw.example/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(calls, 2);
+    assert.equal(cancelledCount, 1);
+    assert.equal(sawAbortSignal, true);
+    const body = await res.json();
+    assert.deepEqual(body.result.tools, [{ name: "pc.system_status" }]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("non-idempotent tools/call does not retry on upstream 502", async () => {
+  const env = makeEnv();
+  const { access_token } = await issueTokens(env);
+
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response("Bad Gateway", { status: 502 });
+  };
+
+  try {
+    const res = await worker.fetch(
+      new Request("https://gw.example/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "pc.system_status", arguments: {} },
+        }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 502);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("wrong APPROVAL_CODE returns 401 with anti-clickjacking headers and no approval hidden input", async () => {
+  const env = makeEnv();
+  const authForm = new FormData();
+  authForm.set("approval", "wrong-secret-attempt");
+  authForm.set("response_type", "code");
+  authForm.set("client_id", "mcp-client-1");
+  authForm.set("redirect_uri", "https://client.example/cb");
+  authForm.set("code_challenge", "dummy-challenge");
+
+  const res = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: authForm }),
+    env,
+  );
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.match(res.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const html = await res.text();
+  assert.doesNotMatch(html, /wrong-secret-attempt/);
+  assert.doesNotMatch(html, /<input[^>]*type="hidden"[^>]*name="approval"/i);
+  assert.match(html, /<input type="hidden" name="client_id" value="mcp-client-1">/);
+});
+
+test("refresh_token rejects mismatched client_id and accepts matching client_id", async () => {
+  const env = makeEnv();
+  const initial = await issueTokens(env);
+
+  const mismatchForm = new FormData();
+  mismatchForm.set("grant_type", "refresh_token");
+  mismatchForm.set("refresh_token", initial.refresh_token);
+  mismatchForm.set("client_id", "other-client");
+
+  const mismatchRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: mismatchForm }),
+    env,
+  );
+  assert.equal(mismatchRes.status, 400);
+  const mismatchBody = await mismatchRes.json();
+  assert.equal(mismatchBody.error, "invalid_grant");
+
+  const matchForm = new FormData();
+  matchForm.set("grant_type", "refresh_token");
+  matchForm.set("refresh_token", initial.refresh_token);
+  matchForm.set("client_id", "mcp-client-1");
+
+  const matchRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: matchForm }),
+    env,
+  );
+  assert.equal(matchRes.status, 200);
+});
+
+test("authorize and register reject fragment, userinfo, non-HTTPS remote, and unlisted redirect_uri", async () => {
+  const env = makeEnv({ ALLOWED_REDIRECT_ORIGINS: "https://trusted.example,http://127.0.0.1:8787" });
+
+  for (const bad of [
+    "javascript:alert(1)",
+    "http://evil.example/cb",
+    "https://other.example/cb",
+    "https://trusted.example/cb#frag",
+    "https://trusted.example/cb#",
+    "https://user:pass@trusted.example/cb",
+    "https://user@trusted.example/cb",
+  ]) {
+    const authRes = await worker.fetch(
+      new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent(bad)}`),
+      env,
+    );
+    assert.equal(authRes.status, 400, `expected 400 on /authorize for ${bad}`);
+
+    const regRes = await worker.fetch(
+      new Request("https://gw.example/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [bad] }),
+      }),
+      env,
+    );
+    assert.equal(regRes.status, 400, `expected 400 on /register for ${bad}`);
+  }
+
+  const regOk = await worker.fetch(
+    new Request("https://gw.example/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://trusted.example/callback"] }),
+    }),
+    env,
+  );
+  assert.equal(regOk.status, 201);
+
+  const okHttps = await issueTokens(env, "https://trusted.example/callback");
+  assert.ok(okHttps.access_token);
+  const okLoopback = await issueTokens(env, "http://127.0.0.1:8787/callback");
+  assert.ok(okLoopback.access_token);
+
+  const openEnv = makeEnv();
+  const openHttps = await issueTokens(openEnv, "https://any-client.example/cb");
+  assert.ok(openHttps.access_token);
+  const openBadFrag = await worker.fetch(
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb#x")}`),
+    openEnv,
+  );
+  assert.equal(openBadFrag.status, 400);
+});
+
+test("POST /authorize fails closed (429) on rate limiter error, non-ok response, or missing binding", async () => {
+  const makeAuthForm = (code) => {
+    const form = new FormData();
+    form.set("approval", code);
+    form.set("response_type", "code");
+    form.set("client_id", "mcp-client-1");
+    form.set("redirect_uri", "https://client.example/cb");
+    form.set("code_challenge", "dummy-challenge");
+    return form;
+  };
+
+  const throwingLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async () => {
+        if (String(name).startsWith("auth:")) throw new Error("DO unavailable");
+        return Response.json({ allowed: true });
+      },
+    }),
+  };
+  const envThrow = makeEnv({ RATE_LIMITER: throwingLimiter });
+  const resThrow = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: makeAuthForm(envThrow.APPROVAL_CODE) }),
+    envThrow,
+  );
+  assert.equal(resThrow.status, 429);
+
+  const nonOkLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async () => {
+        if (String(name).startsWith("auth:")) return new Response("error", { status: 500 });
+        return Response.json({ allowed: true });
+      },
+    }),
+  };
+  const envNonOk = makeEnv({ RATE_LIMITER: nonOkLimiter });
+  const resNonOk = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: makeAuthForm(envNonOk.APPROVAL_CODE) }),
+    envNonOk,
+  );
+  assert.equal(resNonOk.status, 429);
+
+  const envMissing = makeEnv({ RATE_LIMITER: undefined });
+  const resMissing = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: makeAuthForm(envMissing.APPROVAL_CODE) }),
+    envMissing,
+  );
+  assert.equal(resMissing.status, 429);
+});
+
+test("POST /mcp rejects invalid JSON fail-closed without calling upstream", async () => {
+  const env = makeEnv();
+  const { access_token } = await issueTokens(env);
+
+  const origFetch = globalThis.fetch;
+  let upstreamCalled = false;
+  globalThis.fetch = async () => {
+    upstreamCalled = true;
+    return new Response("{}", { status: 200 });
+  };
+
+  try {
+    const res = await worker.fetch(
+      new Request("https://gw.example/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+        body: "{not-valid-json",
+      }),
+      env,
+    );
+    assert.equal(res.status, 400);
+    assert.equal(upstreamCalled, false);
+    const body = await res.json();
+    assert.equal(body.error?.code, -32700);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("bumping TOKEN_VERSION revokes tokens, and legacy tokens without v work only on v1", async () => {
+  const envV1 = makeEnv({ TOKEN_VERSION: "1" });
+  const issued = await issueTokens(envV1);
+
+  const envV2 = makeEnv({ TOKEN_VERSION: "2" });
+
+  const mcpRes = await worker.fetch(
+    new Request("https://gw.example/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${issued.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }),
+    envV2,
+  );
+  assert.equal(mcpRes.status, 401);
+
+  const refForm = new FormData();
+  refForm.set("grant_type", "refresh_token");
+  refForm.set("refresh_token", issued.refresh_token);
+  const refRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: refForm }),
+    envV2,
+  );
+  assert.equal(refRes.status, 400);
+  assert.equal((await refRes.json()).error, "invalid_grant");
+
+  const legacyRt = await signTestToken(envV1.TOKEN_SECRET, {
+    t: "rt",
+    cid: "mcp-client-1",
+    exp: Date.now() + 60_000,
+  });
+  const legForm1 = new FormData();
+  legForm1.set("grant_type", "refresh_token");
+  legForm1.set("refresh_token", legacyRt);
+  const legOk = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: legForm1 }),
+    envV1,
+  );
+  assert.equal(legOk.status, 200);
+
+  const legForm2 = new FormData();
+  legForm2.set("grant_type", "refresh_token");
+  legForm2.set("refresh_token", legacyRt);
+  const legDeny = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: legForm2 }),
+    envV2,
+  );
+  assert.equal(legDeny.status, 400);
+});
+
+test("refresh_token past abs_exp is rejected even if exp is still in the future", async () => {
+  const env = makeEnv();
+  const expiredAbsRt = await signTestToken(env.TOKEN_SECRET, {
+    t: "rt",
+    v: "1",
+    cid: "mcp-client-1",
+    exp: Date.now() + 60_000,
+    abs_exp: Date.now() - 1000,
+  });
+  const form = new FormData();
+  form.set("grant_type", "refresh_token");
+  form.set("refresh_token", expiredAbsRt);
+  const res = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: form }),
+    env,
+  );
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, "invalid_grant");
+});
+
+test("UPSTREAM_SERVICE binding routes /mcp without calling global fetch", async () => {
+  let serviceCalls = 0;
+  let globalFetchCalled = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    globalFetchCalled = true;
+    throw new Error("global fetch must not be called when UPSTREAM_SERVICE is bound");
+  };
+
+  try {
+    const env = makeEnv({
+      UPSTREAM_URL: undefined,
+      UPSTREAM_SERVICE: {
+        fetch: async (url) => {
+          serviceCalls += 1;
+          assert.equal(url, "https://internal/mcp");
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      },
+    });
+    const { access_token } = await issueTokens(env);
+    const res = await worker.fetch(
+      new Request("https://gw.example/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(serviceCalls, 1);
+    assert.equal(globalFetchCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("SEP-1046 client_credentials + private_key_jwt mints short-lived token for /mcp and /cli without CLI_TOKEN", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+  const { privateKey: wrongKey } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+
+  const env = makeEnv({
+    CLI_TOKEN: undefined,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+    UPSTREAM_SERVICE: {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+  });
+
+  // Metadata advertises client_credentials & private_key_jwt
+  const metaRes = await worker.fetch(new Request("https://gw.example/.well-known/oauth-authorization-server"), env);
+  const meta = await metaRes.json();
+  assert.ok(meta.grant_types_supported.includes("client_credentials"));
+  assert.ok(meta.token_endpoint_auth_methods_supported.includes("private_key_jwt"));
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-12345678" },
+  );
+
+  const form = new FormData();
+  form.set("grant_type", "client_credentials");
+  form.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  form.set("client_assertion", validJwt);
+
+  const tokRes = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: form }), env);
+  assert.equal(tokRes.status, 200);
+  const tok = await tokRes.json();
+  assert.equal(tok.expires_in, 900);
+  assert.equal(tok.refresh_token, undefined);
+  assert.ok(tok.access_token);
+
+  // Short-lived OAuth token works on /cli/tools even when static CLI_TOKEN is unset
+  const cliRes = await worker.fetch(
+    new Request("https://gw.example/cli/tools", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tok.access_token}` },
+    }),
+    env,
+  );
+  assert.equal(cliRes.status, 200);
+  const cliBody = await cliRes.json();
+  assert.deepEqual(cliBody.tools, [{ name: "pc.system_status" }]);
+
+  // Reject wrong signature
+  const badSigJwt = await signEs256Jwt(
+    wrongKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-bad-sig1" },
+  );
+  const badForm = new FormData();
+  badForm.set("grant_type", "client_credentials");
+  badForm.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  badForm.set("client_assertion", badSigJwt);
+  const badRes = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: badForm }), env);
+  assert.equal(badRes.status, 401);
+
+  // Reject overly long assertion (>120s)
+  const longJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 600, jti: "jti-long-ttl" },
+  );
+  const longForm = new FormData();
+  longForm.set("grant_type", "client_credentials");
+  longForm.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  longForm.set("client_assertion", longJwt);
+  const longRes = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: longForm }), env);
+  assert.equal(longRes.status, 401);
+});
+
+test("/cli/* rejects 24h interactive OAuth access tokens (requires m2m === true)", async () => {
+  const { publicJwk } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+  const env = makeEnv({
+    CLI_TOKEN: undefined,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+    UPSTREAM_SERVICE: {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+  });
+  const interactive = await issueTokens(env);
+  const cliRes = await worker.fetch(
+    new Request("https://gw.example/cli/tools", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${interactive.access_token}` },
+    }),
+    env,
+  );
+  assert.equal(cliRes.status, 401);
+});
+
+test("M2M JWKS rejects entries missing kid or sub and requires header.kid match", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // JWK missing sub must be ignored fail-closed
+  const { sub: _omitSub, ...jwkNoSub } = publicJwk;
+  const envNoSub = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [jwkNoSub] }) });
+  const jwtValid = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-nosub-1234" },
+  );
+  const formNoSub = new FormData();
+  formNoSub.set("grant_type", "client_credentials");
+  formNoSub.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  formNoSub.set("client_assertion", jwtValid);
+  const resNoSub = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: formNoSub }), envNoSub);
+  assert.equal(resNoSub.status, 401);
+
+  // JWK missing kid must be ignored fail-closed
+  const { kid: _omitKid, ...jwkNoKid } = publicJwk;
+  const envNoKid = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [jwkNoKid] }) });
+  const formNoKid = new FormData();
+  formNoKid.set("grant_type", "client_credentials");
+  formNoKid.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  formNoKid.set("client_assertion", jwtValid);
+  const resNoKid = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: formNoKid }), envNoKid);
+  assert.equal(resNoKid.status, 401);
+
+  // Assertion without header.kid must be rejected even when only 1 key is configured
+  const envValid = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }) });
+  const jwtNoKidHdr = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-nokid-1234" },
+  );
+  const formNoKidHdr = new FormData();
+  formNoKidHdr.set("grant_type", "client_credentials");
+  formNoKidHdr.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  formNoKidHdr.set("client_assertion", jwtNoKidHdr);
+  const resNoKidHdr = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: formNoKidHdr }), envValid);
+  assert.equal(resNoKidHdr.status, 401);
+});
+
+test("M2M client_credentials rejects replayed jti assertions via RATE_LIMITER", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+  const counts = new Map();
+  const statefulLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async (urlStr) => {
+        const limit = Number(new URL(urlStr).searchParams.get("limit") || 120);
+        const next = (counts.get(name) || 0) + 1;
+        counts.set(name, next);
+        return Response.json({ allowed: next <= limit });
+      },
+    }),
+  };
+  const env = makeEnv({
+    RATE_LIMITER: statefulLimiter,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const replayJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-replay-once1" },
+  );
+
+  const makeReq = () => {
+    const f = new FormData();
+    f.set("grant_type", "client_credentials");
+    f.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+    f.set("client_assertion", replayJwt);
+    return new Request("https://gw.example/token", { method: "POST", body: f });
+  };
+
+  const first = await worker.fetch(makeReq(), env);
+  assert.equal(first.status, 200);
+
+  const second = await worker.fetch(makeReq(), env);
+  assert.equal(second.status, 401);
+  assert.equal((await second.json()).error, "invalid_client");
+});
+
+test("M2M jti replay window is at least 180s to cover 120s lifetime plus 30s future iat skew", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-1", "gemini-task-vm");
+  const counts = new Map();
+  let observedJtiWindowMs = 0;
+  const inspectingLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async (urlStr) => {
+        const u = new URL(urlStr);
+        const limit = Number(u.searchParams.get("limit") || 120);
+        const windowMs = Number(u.searchParams.get("window") || 10000);
+        if (String(name).startsWith("jti:")) observedJtiWindowMs = windowMs;
+        const next = (counts.get(name) || 0) + 1;
+        counts.set(name, next);
+        return Response.json({ allowed: next <= limit });
+      },
+    }),
+  };
+  const env = makeEnv({
+    RATE_LIMITER: inspectingLimiter,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const skewedIat = nowSec + 25;
+  const skewedJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-1" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: skewedIat, exp: skewedIat + 120, jti: "jti-skew-boundary1" },
+  );
+  const makeReq = () => {
+    const f = new FormData();
+    f.set("grant_type", "client_credentials");
+    f.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+    f.set("client_assertion", skewedJwt);
+    return new Request("https://gw.example/token", { method: "POST", body: f });
+  };
+
+  const first = await worker.fetch(makeReq(), env);
+  assert.equal(first.status, 200);
+  assert.ok(observedJtiWindowMs >= 180_000, `expected jti window >= 180000ms, got ${observedJtiWindowMs}`);
+
+  const second = await worker.fetch(makeReq(), env);
+  assert.equal(second.status, 401);
+});

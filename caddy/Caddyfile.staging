@@ -1,0 +1,42 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+import /etc/caddy/dsh-routes.caddy
+
+# Private test network only. Host ports are not published.
+:8080 {
+	route {
+		# Explicit order: reject unknown authorities before ANY proxy route.
+		@wrong_host not header Host localhost:18080
+		respond @wrong_host "invalid host" 400
+
+		handle /oauth2/* {
+			reverse_proxy oauth2-proxy:4180 {
+				header_up X-Real-IP {remote_host}
+				header_up X-Forwarded-Proto http
+				header_up X-Forwarded-Host localhost:18080
+				header_up X-Forwarded-Uri {uri}
+			}
+		}
+		handle {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth oauth2-proxy:4180 {
+					uri /oauth2/auth
+					header_up X-Real-IP {remote_host}
+					@unauthorized status 401
+					handle_response @unauthorized {
+						# '*' is essential: a relative '/...' would otherwise be
+						# parsed as a path matcher, letting the rejection fall through.
+						redir * /oauth2/sign_in?rd=http://localhost:18080 302
+					}
+				}
+				# Run only after authentication. URI rewriting must be later.
+				import dsh-routes
+			}
+		}
+	}
+}

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bash syntax
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git ls-files '*.sh')
+          for f in "${files[@]}"; do
+            bash -n "$f"
+          done
+
+      - name: ShellCheck (advisory)
+        continue-on-error: true
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "shellcheck not available"
+            exit 0
+          fi
+          mapfile -t files < <(git ls-files '*.sh')
+          shellcheck -S warning "${files[@]}"
+
+  worker-auth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Worker auth regression tests
+        run: node --test workers/memory-mcp/worker.auth.test.js workers/muse-relay/worker.auth.test.js workers/mcp-gateway/worker.auth.test.js
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: markdownlint
+        run: >-
+          npx --yes markdownlint-cli@0.49.1 -c .markdownlint.jsonc --dot
+          README.md docs/

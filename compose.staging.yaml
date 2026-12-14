@@ -1,0 +1,113 @@
+# Local-test only. Does not connect to DSH, its credentials, DNS or Tailscale.
+# No host networking, no privileged containers and no Docker socket mounts.
+name: dsh-passkey-staging
+
+x-restricted: &restricted
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+  pids_limit: 128
+  mem_limit: 256m
+  tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+  networks: [isolated]
+
+services:
+  pocket-id:
+    <<: *restricted
+    image: ghcr.io/pocket-id/pocket-id:v2.19.2@sha256:3ee23895d6a3adb5dd5de801a4fd31fc31b960e6dfbea9b5200e33cf477695eb
+    pull_policy: never
+    entrypoint: ["/app/pocket-id"]
+    env_file: ["./pocket-id/pocket-id.env"]
+    # Enforced here: an old .env file cannot expose host listeners or enable signups.
+    environment:
+      APP_URL: http://localhost:14111
+      INTERNAL_APP_URL: http://pocket-id:1411
+      HOST: 0.0.0.0
+      PORT: "1411"
+      ACTORS_HOST: 127.0.0.1
+      ACTORS_PORT: "1414"
+      TRUST_PROXY: "false"
+      UI_CONFIG_DISABLED: "true"
+      ALLOW_USER_SIGNUPS: disabled
+      WEBAUTHN_USER_VERIFICATION: required
+      EMAIL_ONE_TIME_ACCESS_AS_UNAUTHENTICATED_ENABLED: "false"
+      ANALYTICS_DISABLED: "true"
+      VERSION_CHECK_DISABLED: "true"
+      ICON_LIBRARY_URL: disabled
+      ALLOW_INSECURE_CALLBACK_URLS: "false"
+      LOG_QUERY_ARGS: "false"
+    volumes:
+      - type: bind
+        source: ./data/pocket-id
+        target: /app/data
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck", "--endpoint", "http://127.0.0.1:1411"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  oauth2-proxy:
+    <<: *restricted
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    pull_policy: never
+    env_file: ["./oauth2-proxy/oauth2-proxy.env"]
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=http://localhost:14111
+      - --skip-oidc-discovery=true
+      - --login-url=http://localhost:14111/authorize
+      - --redeem-url=http://pocket-id:1411/api/oidc/token
+      - --oidc-jwks-url=http://pocket-id:1411/.well-known/jwks.json
+      - --profile-url=http://pocket-id:1411/api/oidc/userinfo
+      - --http-address=0.0.0.0:4180
+      - --upstream=static://202
+      - --reverse-proxy=false
+      - --authenticated-emails-file=/etc/oauth2-proxy/allowed-users.txt
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --code-challenge-method=S256
+      - --insecure-oidc-skip-nonce=false
+      - --cookie-name=dsh-passkey-staging
+      - --cookie-secure=false
+      - --cookie-httponly=true
+      - --cookie-samesite=lax
+      - --cookie-expire=1h
+      - --redirect-url=http://localhost:18080/oauth2/callback
+      - --whitelist-domain=localhost:18080
+      - --request-logging=false
+      - --auth-logging=false
+    volumes:
+      - ./oauth2-proxy/allowed-users.staging.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+    depends_on:
+      pocket-id: {condition: service_healthy}
+
+  caddy:
+    <<: *restricted
+    image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
+    pull_policy: never
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - ./caddy/Caddyfile.staging:/etc/caddy/Caddyfile:ro
+      - ./caddy/dsh-routes.caddy:/etc/caddy/dsh-routes.caddy:ro
+    depends_on:
+      oauth2-proxy: {condition: service_started}
+    environment:
+      DSH_WEB_UPSTREAM: http://upstream-echo:8081
+      DSH_AGENT_UPSTREAM: http://upstream-echo:8082
+
+  upstream-echo:
+    <<: *restricted
+    image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
+    pull_policy: never
+    command: ["caddy", "run", "--config", "/etc/caddy/upstream.Caddyfile", "--adapter", "caddyfile"]
+    volumes: ["./caddy/upstream.Caddyfile:/etc/caddy/upstream.Caddyfile:ro"]
+    # No published ports: only the private test network can reach the mock upstream.
+
+networks:
+  isolated:
+    internal: true
+    labels: {purpose: dsh-passkey-local-test}

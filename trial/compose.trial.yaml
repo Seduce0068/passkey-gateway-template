@@ -1,0 +1,162 @@
+# Local-test only. Does not connect to DSH, its credentials, DNS or Tailscale.
+# No host networking, no privileged containers and no Docker socket mounts.
+name: dsh-passkey-trial
+
+# 2026-11-12: oauth2-proxy のプロアクティブ・リフレッシュを無効化（--cookie-refresh=0）。
+# 旧設定の 1h リフレッシュは、DSH クライアントの並列リクエストで同時発火し、
+# Pocket ID の refresh token ローテーションと競合してゲートセッションを破棄していた。
+# その結果、失効直後の /api 呼び出しがログインへ302され、ブラウザのCORSで
+# "Failed to fetch"（DSH表示: gateway/internal … session/create failed）になっていた。
+# 詳細: docs/dsh-session-create-failed-2026-11-11.md
+# Cookie は --cookie-expire=168h（7日）のまま有効。
+
+x-restricted: &restricted
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+  pids_limit: 128
+  mem_limit: 256m
+  tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+
+services:
+  oauth2-proxy-agent:
+    <<: *restricted
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    pull_policy: never
+    env_file: ["./oauth2-proxy/oauth2-proxy.env"]
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://${ID_HOST:?}
+      - --skip-oidc-discovery=false
+      - --oidc-jwks-url=https://${ID_HOST:?}/.well-known/jwks.json
+      - --login-url=https://${ID_HOST:?}/authorize
+      - --http-address=127.0.0.1:14181
+      - --upstream=static://202
+      - --reverse-proxy=false
+      - --authenticated-emails-file=/etc/oauth2-proxy/allowed-users.txt
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --code-challenge-method=S256
+      - --cookie-csrf-per-request=true
+      - --cookie-csrf-per-request-limit=5
+      - --insecure-oidc-skip-nonce=false
+      - --cookie-name=dsh-passkey-agent
+      # search.example.invalid（RustXNG）でも同じセッションを使うため、
+      # ゾーン全体に Cookie を配る。redirect URL は app のまま（IdP 登録済み）。
+      - --cookie-domain=.example.invalid
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=none
+      - --cookie-expire=168h
+      - --cookie-refresh=0
+      - --scope=openid email profile offline_access
+      - --redirect-url=https://${PUBLIC_HOST:?}/oauth2/callback
+      - --whitelist-domain=${PUBLIC_HOST:?}
+      - --whitelist-domain=search.example.invalid
+      - --request-logging=false
+      - --auth-logging=false
+    volumes:
+      - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+
+  oauth2-proxy-code:
+    <<: *restricted
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    pull_policy: never
+    env_file: ["./oauth2-proxy/oauth2-proxy.env"]
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://${ID_HOST:?}
+      - --skip-oidc-discovery=false
+      - --oidc-jwks-url=https://${ID_HOST:?}/.well-known/jwks.json
+      - --login-url=https://${ID_HOST:?}/authorize
+      - --http-address=127.0.0.1:14183
+      - --upstream=static://202
+      - --reverse-proxy=false
+      - --authenticated-emails-file=/etc/oauth2-proxy/allowed-users.txt
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --code-challenge-method=S256
+      - --cookie-csrf-per-request=true
+      - --cookie-csrf-per-request-limit=5
+      - --insecure-oidc-skip-nonce=false
+      - --cookie-name=dsh-passkey-code
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=none
+      - --cookie-expire=24h
+      - --cookie-refresh=0
+      - --scope=openid email profile offline_access
+      - --redirect-url=https://${CODE_HOST:?}/oauth2/callback
+      - --whitelist-domain=${CODE_HOST:?}
+      - --request-logging=false
+      - --auth-logging=false
+    volumes:
+      - ./oauth2-proxy/allowed-users-code.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+
+  oauth2-proxy-ha:
+    <<: *restricted
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    pull_policy: never
+    env_file: ["./oauth2-proxy/oauth2-proxy.env"]
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://${ID_HOST:?}
+      - --skip-oidc-discovery=false
+      - --oidc-jwks-url=https://${ID_HOST:?}/.well-known/jwks.json
+      - --login-url=https://${ID_HOST:?}/authorize
+      - --http-address=127.0.0.1:14184
+      - --upstream=static://202
+      - --reverse-proxy=false
+      - --authenticated-emails-file=/etc/oauth2-proxy/allowed-users.txt
+      - --set-xauthrequest=true
+      - --skip-provider-button=true
+      - --code-challenge-method=S256
+      - --cookie-csrf-per-request=true
+      - --cookie-csrf-per-request-limit=5
+      - --insecure-oidc-skip-nonce=false
+      - --cookie-name=dsh-passkey-ha
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=none
+      - --cookie-expire=168h
+      - --cookie-refresh=0
+      - --scope=openid email profile offline_access
+      - --redirect-url=https://${HA_HOST:?}/oauth2/callback
+      - --whitelist-domain=${HA_HOST:?}
+      - --request-logging=false
+      - --auth-logging=false
+    volumes:
+      - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro
+
+  caddy:
+    <<: *restricted
+    stop_grace_period: 20s
+    image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
+    pull_policy: never
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # /__health は Caddyfile.gate 内の loopback 専用リスナ（:14491）
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:14491/__health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ./caddy/Caddyfile.gate:/etc/caddy/Caddyfile:ro
+      - ./caddy/dsh-token.txt:/etc/caddy/dsh-token.txt:ro
+      - ${ARCH_TIER0_DIR:-${HOME}/.agents/docs/architecture}:/srv/arch/tier0:ro
+      - ${ARCH_TIER1_DIR:-${HOME}/agent-hub/architecture}:/srv/arch/tier1:ro
+    env_file:
+      - ./caddy/caddy.env
+      - ../site.env
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      oauth2-proxy-agent: {condition: service_started}
+    environment:
+      DSH_AGENT_UPSTREAM: http://127.0.0.1:3081

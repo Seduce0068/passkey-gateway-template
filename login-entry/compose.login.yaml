@@ -1,0 +1,36 @@
+# S1 第1段階: 登録用ログイン入口（ローカルのみ）。
+# 既存の Serve / 3080 / 3081 / UFW は変更しない。
+name: dsh-passkey-login
+
+services:
+  caddy-login:
+    image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
+    pull_policy: never
+    container_name: dsh-passkey-login-caddy
+    restart: unless-stopped
+    user: "1000:1000"
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 256m
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+    network_mode: host
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # /__health は Caddyfile.login 内の loopback 専用リスナ（:14490）
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:14490/__health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    env_file:
+      - ../site.env
+    volumes:
+      - ./Caddyfile.login:/etc/caddy/Caddyfile:ro
