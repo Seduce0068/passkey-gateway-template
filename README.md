@@ -15,7 +15,8 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 
 1. `site.env.example`・`pocket-id/pocket-id.env.example`・`oauth2-proxy/oauth2-proxy.env.example` をコピーし、
    自身のドメイン（`example.invalid` 箇所）と環境変数を設定します。
-2. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
+2. `site.env` を複製した後、`trial/.env` と `register/.env` へのシンボリックリンクを作成します。
+3. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
 
 ## ライセンス
 
