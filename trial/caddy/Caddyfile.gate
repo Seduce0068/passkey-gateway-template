@@ -307,10 +307,10 @@
 			Strict-Transport-Security "max-age=15552000; includeSubDomains"
 			-Via
 		}
-		@wrong_host not host search.example.invalid
+		@wrong_host not host {$SEARCH_HOST}
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
-			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$SEARCH_HOST}/>https://{$SEARCH_HOST}/</a> です。</p></body></html>" 400
 		}
 		handle /oauth2/* {
 			reverse_proxy 127.0.0.1:14181 {

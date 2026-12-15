@@ -47,7 +47,7 @@ services:
       - --cookie-name=dsh-passkey-agent
       # search.example.invalid（RustXNG）でも同じセッションを使うため、
       # ゾーン全体に Cookie を配る。redirect URL は app のまま（IdP 登録済み）。
-      - --cookie-domain=.example.invalid
+      - --cookie-domain=${COOKIE_DOMAIN:-.example.invalid}
       - --cookie-secure=true
       - --cookie-httponly=true
       - --cookie-samesite=none
@@ -56,7 +56,7 @@ services:
       - --scope=openid email profile offline_access
       - --redirect-url=https://${PUBLIC_HOST:?}/oauth2/callback
       - --whitelist-domain=${PUBLIC_HOST:?}
-      - --whitelist-domain=search.example.invalid
+      - --whitelist-domain=${SEARCH_HOST:-search.example.invalid}
       - --request-logging=false
       - --auth-logging=true
     volumes:
