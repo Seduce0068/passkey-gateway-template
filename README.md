@@ -13,7 +13,8 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 
 ## 使い方
 
-1. 秘密情報は `scripts/gen-staging-env.sh` で生成します（プレースホルダ検証つき。生成済みの鍵・DBはリセットしません）。手動でコピーする場合は各 `*.env.example` の `REPLACE_` プレースホルダが残らないことを確認してください。
+1. 秘密情報は `scripts/gen-staging-env.sh` で生成します（プレースホルダ検証つき。生成済みの鍵・DBはリセットしません）。
+   手動でコピーする場合は各 `*.env.example` の `REPLACE_` プレースホルダが残らないことを確認してください。
 2. `site.env.example` を `site.env` へ複製し、自身のドメイン（`example.invalid` 箇所）を設定します。その後 `trial/.env` と `register/.env` へのシンボリックリンクを作成します。
 3. 起動は `scripts/start-gate-stack.sh` が公式手順です（`trial/compose.trial.yaml` と `trial/compose.trial.override.yaml` の両方を適用します。基本 compose だけでは各サービスが別コンテナ内の loopback で待受するため Caddy から到達できません）。
 4. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
