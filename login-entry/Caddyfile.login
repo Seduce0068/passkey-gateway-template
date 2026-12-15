@@ -220,7 +220,13 @@
 			copy_headers X-Auth-Request-User X-Auth-Request-Email
 			@unauthorized status 401
 			handle_response @unauthorized {
-				redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+				@non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+				handle @non_doc {
+					respond "Authentication required." 401
+				}
+				handle {
+					redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+				}
 			}
 		}
 		reverse_proxy 127.0.0.1:49374 {

@@ -9,6 +9,8 @@ name: dsh-passkey-trial
 # "Failed to fetch"（DSH表示: gateway/internal … session/create failed）になっていた。
 # 詳細: docs/dsh-session-create-failed-2026-11-11.md
 # Cookie は --cookie-expire=168h（7日）のまま有効。
+# 2026-12-15: PWA 並列リクエストでの CSRF Cookie 押し出し緩和と 403 Request ID 追跡のため
+# --cookie-csrf-per-request-limit=15 および --auth-logging=true に変更。
 
 x-restricted: &restricted
   user: "1000:1000"
@@ -40,7 +42,7 @@ services:
       - --skip-provider-button=true
       - --code-challenge-method=S256
       - --cookie-csrf-per-request=true
-      - --cookie-csrf-per-request-limit=5
+      - --cookie-csrf-per-request-limit=15
       - --insecure-oidc-skip-nonce=false
       - --cookie-name=dsh-passkey-agent
       # search.example.invalid（RustXNG）でも同じセッションを使うため、
@@ -56,7 +58,7 @@ services:
       - --whitelist-domain=${PUBLIC_HOST:?}
       - --whitelist-domain=search.example.invalid
       - --request-logging=false
-      - --auth-logging=false
+      - --auth-logging=true
     volumes:
       - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro
 
@@ -79,7 +81,7 @@ services:
       - --skip-provider-button=true
       - --code-challenge-method=S256
       - --cookie-csrf-per-request=true
-      - --cookie-csrf-per-request-limit=5
+      - --cookie-csrf-per-request-limit=15
       - --insecure-oidc-skip-nonce=false
       - --cookie-name=dsh-passkey-code
       - --cookie-secure=true
@@ -91,7 +93,7 @@ services:
       - --redirect-url=https://${CODE_HOST:?}/oauth2/callback
       - --whitelist-domain=${CODE_HOST:?}
       - --request-logging=false
-      - --auth-logging=false
+      - --auth-logging=true
     volumes:
       - ./oauth2-proxy/allowed-users-code.txt:/etc/oauth2-proxy/allowed-users.txt:ro
 
@@ -114,7 +116,7 @@ services:
       - --skip-provider-button=true
       - --code-challenge-method=S256
       - --cookie-csrf-per-request=true
-      - --cookie-csrf-per-request-limit=5
+      - --cookie-csrf-per-request-limit=15
       - --insecure-oidc-skip-nonce=false
       - --cookie-name=dsh-passkey-ha
       - --cookie-secure=true
@@ -126,7 +128,7 @@ services:
       - --redirect-url=https://${HA_HOST:?}/oauth2/callback
       - --whitelist-domain=${HA_HOST:?}
       - --request-logging=false
-      - --auth-logging=false
+      - --auth-logging=true
     volumes:
       - ./oauth2-proxy/allowed-users.staging.local.txt:/etc/oauth2-proxy/allowed-users.txt:ro
 
@@ -146,6 +148,7 @@ services:
     volumes:
       - ./caddy/Caddyfile.gate:/etc/caddy/Caddyfile:ro
       - ./caddy/dsh-token.txt:/etc/caddy/dsh-token.txt:ro
+      - ${PC_BRIDGE_TOKEN_FILE:-${HOME}/.config/cloudflare/pc-bridge-token}:/etc/caddy/pc-bridge-token.txt:ro
       - ${ARCH_TIER0_DIR:-${HOME}/.agents/docs/architecture}:/srv/arch/tier0:ro
       - ${ARCH_TIER1_DIR:-${HOME}/agent-hub/architecture}:/srv/arch/tier1:ro
     env_file:
