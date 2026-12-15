@@ -82,3 +82,7 @@ oauth2-proxy agent の Cookie は `SameSite=None; Secure` が必要になる。
 - Caddyfile.staging の Sec-Fetch-Site 上書きは 2 箇所に削減。
 - compose.trial.yaml の agent ログは無効化。
 - トークンファイルの権限と gitignore は運用側で担保する。
+
+## 追記（2026-12-16）: 現行実装との差異
+
+本 ADR の Decision 1（空トークン時に注入しないガード）、Decision 3（Sec-Fetch-Site 上書きの限定）、Decision 5（agent の auth-logging）、Decision 6（SameSite=None の範囲）は、現行の Caddyfile / compose の実装と一部異なります。現行の正は各設定ファイルであり、本 ADR は履歴として残します。空トークン時のガード実装と SameSite 置換範囲の Cookie 名限定は今後の課題です。
