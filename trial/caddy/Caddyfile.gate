@@ -213,6 +213,38 @@
 			}
 		}
 
+		# DSH Headless ジョブ進捗・Lease ライブビューア（Passkey 認証必須・読み取り専用）
+		@jobs_ui path /jobs /jobs/ /jobs/api /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
+		handle @jobs_ui {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				request_header -X-Bridge-Token
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						@jobs_non_doc path /jobs/api /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
+						handle @jobs_non_doc {
+							respond `{"error":"unauthorized"}` 401
+						}
+						handle {
+							redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						}
+					}
+				}
+				@jobs_bare path /jobs
+				redir @jobs_bare /jobs/ 308
+				reverse_proxy {$PC_BRIDGE_UPSTREAM:127.0.0.1:8088} {
+					import upstream_retry
+					header_up X-Bridge-Token {file./etc/caddy/pc-bridge-token.txt}
+				}
+			}
+		}
+
 		handle {
 			route {
 				request_header -X-Auth-Request-User
@@ -224,9 +256,18 @@
 					copy_headers X-Auth-Request-Email X-Auth-Request-User
 					@unauthorized status 401
 					handle_response @unauthorized {
-						# クエリは rd に載せない（トークンのログ・履歴残留を防ぐ）。
-						# 認証後は / でゲートが新しいトークンを注入する。
-						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						# 2026-12-15: PWA/SPA の背景 API・非ドキュメント通信が /oauth2/sign_in へ
+						# 302 連鎖すると per-request CSRF Cookie が押し出され、認証中タブが 403 になる。
+						# Sec-Fetch-Dest が付く非ドキュメント要求は 401 のまま返し、Cookie 浪費を防ぐ。
+						@non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+						handle @non_doc {
+							respond "Authentication required." 401
+						}
+						handle {
+							# クエリは rd に載せない（トークンのログ・履歴残留を防ぐ）。
+							# 認証後は / でゲートが新しいトークンを注入する。
+							redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						}
 					}
 				}
 				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
@@ -269,7 +310,7 @@
 		@wrong_host not host search.example.invalid
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
-			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
 		}
 		handle /oauth2/* {
 			reverse_proxy 127.0.0.1:14181 {

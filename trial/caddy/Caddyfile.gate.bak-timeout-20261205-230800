@@ -1,0 +1,271 @@
+{
+	# 設定変更は `caddy reload`（scripts/gate-reload.sh）で反映する。
+	# TCP ではなくコンテナ内 tmpfs の unix socket に限定する。
+	admin unix//tmp/caddy-admin.sock
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1
+		# Cloudflare が付ける実クライアント IP を信頼する（loopback からのみ受ける）
+		trusted_proxies static 127.0.0.1/32
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+# 下流の再起動（数秒〜20秒）を 502 にせず待つ。
+# 初回接続が拒否された場合のみ再試行し、応答が始まった後の再送はしない。
+(upstream_retry) {
+	lb_try_duration 20s
+	lb_try_interval 250ms
+}
+
+# 試用/本番ゲートの内部Caddy。すべてループバックのみ待受。
+# 各入口は「正しいHost以外を400で拒否」→「認証」→「転送」の順を route で固定する。
+
+# --- 8445: agentrouter ゲート ---
+:18889 {
+	bind 127.0.0.1
+	log {
+		output stdout
+		# 4xx/5xx は uri ごと残るため、クエリの token だけを落とす
+		level WARN
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					delete token
+				}
+			}
+		}
+	}
+	route {
+		header {
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "same-origin"
+			Strict-Transport-Security "max-age=15552000; includeSubDomains"
+			-Via
+		}
+		@wrong_host not host {$PUBLIC_HOST:invalid.invalid}
+		handle @wrong_host {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$PUBLIC_HOST:invalid.invalid}/>https://{$PUBLIC_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$PUBLIC_HOST:invalid.invalid}/</p></body></html>" 400
+		}
+
+		# PWA cold launch fetches these shell assets before any session exists.
+		# Static/public only: no API or conversation data bypasses forward_auth.
+		# 正規化差 (//, /./, %2f, 大文字) を突いたゲート迂回を落とす
+		# パスのみを検査する（2026-12-05: 従来は {http.request.uri} を見ていたため、
+		# 添付の mediaType=image%2Fpng など正当なクエリの %2F まで 404 にしていた）。
+		# パス側の //・/./・%2f によるゲート迂回は従来どおり拒否する。
+		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F")
+		handle @odd_uri {
+			respond "不正なパスです。 / Invalid path." 404
+		}
+		# 実在する資産のみ許可（404 になるパスは入れない）
+		@publicPwa path_regexp pwa ^/(sw\.js|manifest\.webmanifest|dsh-mobile-maxxing\.webmanifest|icon-192\.png|icon-512\.png|icon-maskable-512\.png|apple-touch-icon\.png|favicon\.ico|favicon\.svg|pwa/icon-192\.png|pwa/icon-512\.png|pwa/apple-touch-icon\.png)$
+		handle @publicPwa {
+			reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
+				import upstream_retry
+				header_up Host {hostport}
+				header_up X-Forwarded-Proto https
+				header_up Sec-Fetch-Site same-origin
+				@dsh_auth_required status 401
+				handle_response @dsh_auth_required {
+					respond "{$DSH_AUTH_GUIDE:DSH が起動準備中です。数秒おいて / を開き直してください。 / Starting up, retry / in a few seconds.}" 401
+				}
+			}
+		}
+
+		handle /oauth2/* {
+			reverse_proxy 127.0.0.1:14181 {
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 30s
+				}
+				import upstream_retry
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {host}
+				header_up X-Forwarded-Uri {uri}
+			}
+		}
+		# /gate-done: トークンを付けずに DSH の / としてプロキシし、
+		# Cookie 認証の 200 (HTML) を返す。forward_auth は必須。
+		@gate_done_exact path /gate-done
+		handle @gate_done_exact {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						redir * /oauth2/sign_in?rd=https://{hostport}/gate-done 302
+					}
+				}
+				rewrite /
+				# 2026-12-03: ここでトークンを再注入すると DSH が必ず 303 を返し、
+				# / → /gate-done → / … の無限リダイレクトになる（実測）。
+				# トークンは入口「/」でのみ注入し、ここは Cookie で通す。
+				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					# DSH の isTrustedRequest は cross-site を 403 で拒否する。
+					# PWA 起動の cross-site を同一オリジンとして正規化して渡す。
+					header_up Sec-Fetch-Site same-origin
+					header_down Set-Cookie "SameSite=Lax" "SameSite=None; Secure"
+					header_down Set-Cookie "SameSite=Strict" "SameSite=None; Secure"
+					header_up X-DSH-Gate-Endpoint gate-done
+				}
+			}
+		}
+
+		@native_passkey path /
+		handle @native_passkey {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+					}
+				}
+				# DSH はクエリに token が残る限り、Cookie が有効でも 303 を返す。
+				# トークンは「Cookie が無い最初の /」だけに付ける（付けると必ず 303）。
+				@needs_token {
+					not header_regexp Cookie (?i)dsh-auth-
+				}
+				rewrite @needs_token ?token={file./etc/caddy/dsh-token.txt}
+				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					# PWA cold launch は cross-site ナビゲーションになるため
+					# DSH セッション Cookie も SameSite=None; Secure で送らせる。
+					header_down Set-Cookie "SameSite=Lax" "SameSite=None; Secure"
+					header_down Set-Cookie "SameSite=Strict" "SameSite=None; Secure"
+					header_up Sec-Fetch-Site same-origin
+					# 2026-12-03: DSH の 303 はそのまま通す。handle_response で
+					# copy_response_headers すると header_down（SameSite 変換）を
+					# 迂回し、Strict Cookie のまま PWA に保存されて認証が続かない。
+					# DSH の Location は "./"（= /）なので、/ に戻れば Cookie で 200。
+				}
+			}
+		}
+
+		handle {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						# クエリは rd に載せない（トークンのログ・履歴残留を防ぐ）。
+						# 認証後は / でゲートが新しいトークンを注入する。
+						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+					}
+				}
+				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
+					import upstream_retry
+					# 公開オリジンのポートを固定（クライアント指定を反射しない）
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-For {client_ip}
+				# DSH の本来の Sec-Fetch-Site をそのまま渡す（上書きしない）。
+					# DSH の 401 に初回ログインの案内を添える。コアモジュールは変更しない。
+					@dsh_auth_required status 401
+					handle_response @dsh_auth_required {
+						respond "{$DSH_AUTH_GUIDE:パスキーでログインし直してください。/ に戻ると自動で再認証します。}" 401
+					}
+				}
+			}
+		}
+	}
+	handle_errors {
+		@unavail expression {http.error.status_code} >= 502
+		handle @unavail {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<html lang=ja><head><meta charset=utf-8><title>一時的な障害</title></head><body><h1>一時的な障害が発生しています</h1><p>数十秒おいて再読み込みしてください。<br>If this persists, check the gate stack.</p></body></html>" 502
+		}
+	}
+}
+
+# --- 18891: search（RustXNG）ゲート ---
+# 認証は agent と同じ oauth2-proxy（127.0.0.1:14181）を再利用する。
+# Cookie は --cookie-domain=.example.invalid で search にも送られる。
+:18891 {
+	bind 127.0.0.1
+	route {
+		header {
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "same-origin"
+			Strict-Transport-Security "max-age=15552000; includeSubDomains"
+			-Via
+		}
+		@wrong_host not host search.example.invalid
+		handle @wrong_host {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
+		}
+		handle /oauth2/* {
+			reverse_proxy 127.0.0.1:14181 {
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 30s
+				}
+				import upstream_retry
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {host}
+				header_up X-Forwarded-Uri {uri}
+			}
+		}
+		handle {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-Host {host}
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+					}
+				}
+				reverse_proxy 127.0.0.1:29484 {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-For {client_ip}
+				}
+			}
+		}
+	}
+}
+
+# 監視用の最小エンドポイント。loopback のみで、Cloudflare の ingress には無い。
+:14491 {
+	bind 127.0.0.1
+	@health path /__health
+	respond @health 200
+	respond 404
+}
