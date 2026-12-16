@@ -10,10 +10,40 @@ const encoder = new TextEncoder();
 
 async function safeEqual(a, b) {
   const [da, db] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+    crypto.subtle.digest("SHA-256", encoder.encode(String(a || ""))),
+    crypto.subtle.digest("SHA-256", encoder.encode(String(b || ""))),
   ]);
-  return crypto.subtle.timingSafeEqual(da, db);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(da, db);
+  }
+  const left = new Uint8Array(da);
+  const right = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+function isSafeApiPath(rawPathname) {
+  if (!rawPathname.startsWith("/api/")) return false;
+  // Reject encoded slashes, backslashes, encoded dots, or control chars before upstream decoding.
+  if (/%2f|%5c|%2e|\\/i.test(rawPathname) || /[\x00-\x1f\x7f]/.test(rawPathname)) {
+    return false;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return false;
+  }
+  if (!decoded.startsWith("/api/") || decoded.includes("\\") || /[\x00-\x1f\x7f]/.test(decoded)) {
+    return false;
+  }
+  const segments = decoded.split("/");
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    return false;
+  }
+  const resolved = new URL(rawPathname, TARGET);
+  return resolved.origin === TARGET && resolved.pathname.startsWith("/api/");
 }
 
 // 固定ウィンドウのカウンタ。IP ごとに 1 インスタンス。
@@ -54,6 +84,9 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/")) {
       return new Response("not found", { status: 404 });
+    }
+    if (!isSafeApiPath(url.pathname)) {
+      return new Response("bad request", { status: 400 });
     }
 
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
