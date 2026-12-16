@@ -16,6 +16,7 @@ function allowAllLimiter() {
 function makeEnv(overrides = {}) {
   return {
     UPSTREAM_URL: "http://127.0.0.1:18790/mcp",
+    ALLOWED_REDIRECT_ORIGINS: "https://client.example",
     UPSTREAM_HEADERS: JSON.stringify({ "X-Bridge-Token": "bridge-test-tok" }),
     ALLOWED_TOOLS: JSON.stringify(["pc.system_status", "pc.dsh_run_status"]),
     APPROVAL_CODE: "approve-123",

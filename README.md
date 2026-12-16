@@ -13,12 +13,15 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 
 ## 使い方
 
-1. `site.env.example`・`pocket-id/pocket-id.env.example`・`oauth2-proxy/oauth2-proxy.env.example` をコピーし、
-   自身のドメイン（`example.invalid` 箇所）と環境変数を設定します。
-2. `site.env` を複製した後、`trial/.env` と `register/.env` へのシンボリックリンクを作成します。
-   `PC_BRIDGE_TOKEN_FILE` のファイルは 0600 で用意してください（`/jobs` の認証に使います）。
-   起動に必要な生成ファイル（`register/pocket-id.env`、`trial/oauth2-proxy/oauth2-proxy.env`、`trial/caddy/caddy.env`（`caddy.env.in` から生成）、`trial/caddy/dsh-token.txt`、`allowed-users*.txt`）は `scripts/gen-staging-env.sh` の生成後に 0600 で配置してください。
-3. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
+1. 秘密情報は `scripts/gen-staging-env.sh` で生成します（プレースホルダ検証つき。生成済みの鍵・DB はリセットしません）。
+   手動でコピーする場合は各 `*.env.example` の `REPLACE_` プレースホルダが残らないことを確認してください。
+2. `site.env.example` を `site.env` へ複製し、自身のドメイン（`example.invalid` 箇所）を設定します。
+   その後 `trial/.env` と `register/.env` へのシンボリックリンクを作成し、
+   `PC_BRIDGE_TOKEN_FILE` を含む生成済み秘密ファイルは 0600 で配置してください。
+3. 起動は `scripts/start-gate-stack.sh` が公式手順です（`trial/compose.trial.yaml` と
+   `trial/compose.trial.override.yaml` の両方を適用します）。基本 compose だけでは各サービスが
+   別コンテナ内の loopback で待受するため Caddy から到達できません。
+4. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
 
 ## ライセンス
 
