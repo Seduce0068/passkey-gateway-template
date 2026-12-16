@@ -39,6 +39,8 @@ retry_up -p dsh-passkey-register \
 	--project-directory "$root/register" \
 	-f "$root/register/compose.register.yaml"
 wait_http "http://127.0.0.1:14111/.well-known/openid-configuration"
+wait_http "http://127.0.0.1:14181/ping"
+wait_http "http://127.0.0.1:18889/" || true
 
 # opencode ゲート用の Basic 認証情報を env ファイルに事前生成
 # （ opencode service が起動していれば ）
@@ -53,8 +55,6 @@ retry_up -p dsh-passkey-trial \
 	--project-directory "$root/trial" \
 	-f "$root/trial/compose.trial.yaml" \
 	-f "$root/trial/compose.trial.override.yaml"
-wait_http "http://127.0.0.1:14181/ping"
-wait_http "http://127.0.0.1:18889/" || true
 
 # 4. Caddyfile だけを変更した場合は、コンテナを作り直さずに reload で反映する。
 #    作り直すと数秒間 14443/14445/14446 が接続拒否になり、Cloudflare 502 になる。

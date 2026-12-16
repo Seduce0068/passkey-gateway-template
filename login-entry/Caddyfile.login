@@ -14,8 +14,8 @@
 	}
 }
 
-# :8443 の唯一の入口。Tailscale Serve が TLS を終端する。
-# ここで Pocket ID と認証ゲートを同じオリジンに束ねる（TLS の入れ子を作らない）。
+# :14443 の入口（id.example.invalid）。Cloudflare Tunnel が TLS を終端する。
+# Pocket ID 本体（127.0.0.1:14111）へ転送する。
 :14443 {
 	bind 127.0.0.1
 	route {
@@ -68,8 +68,8 @@
 	}
 }
 
-# :8445 の入口。agentrouter をパスキーゲートの背後に置く。
-# authority を host:8445 に固定し、web (host / host:8443) と Cookie を分離する。
+# :14445 の入口（app.example.invalid / search.example.invalid）。Cloudflare Tunnel が TLS を終端する。
+# パスキーゲート（127.0.0.1:18889 / 127.0.0.1:18891）および oauth2-proxy（127.0.0.1:14181）へ振り分ける。
 :14445 {
 	bind 127.0.0.1
 	route {
@@ -81,7 +81,7 @@
 		-Via
 	}
 
-	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} {$SEARCH_HOST}
+	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} search.example.invalid
 	handle @wrong_host_agent {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$PUBLIC_HOST:invalid.invalid}/>https://{$PUBLIC_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$PUBLIC_HOST:invalid.invalid}/</p></body></html>" 400
@@ -128,8 +128,8 @@
 		}
 	}
 
-	# {$SEARCH_HOST}（RustXNG）は専用ゲートへ。認証は 18891 側で行う。
-	@search_host host {$SEARCH_HOST}
+	# search.example.invalid（RustXNG）は専用ゲートへ。認証は 18891 側で行う。
+	@search_host host search.example.invalid
 	handle @search_host {
 		reverse_proxy 127.0.0.1:18891 {
 				transport http {

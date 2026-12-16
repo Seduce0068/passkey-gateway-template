@@ -64,6 +64,8 @@
 		# 実在する資産のみ許可（404 になるパスは入れない）
 		@publicPwa path_regexp pwa ^/(sw\.js|manifest\.webmanifest|dsh-mobile-maxxing\.webmanifest|icon-192\.png|icon-512\.png|icon-maskable-512\.png|apple-touch-icon\.png|favicon\.ico|favicon\.svg|pwa/icon-192\.png|pwa/icon-512\.png|pwa/apple-touch-icon\.png)$
 		handle @publicPwa {
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Email
 			reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
 				import upstream_retry
 				header_up Host {hostport}
@@ -146,6 +148,11 @@
 				@needs_token {
 					not header_regexp Cookie (?i)dsh-auth-
 				}
+				@needs_token_with_query {
+					expression {http.request.uri.query} != ""
+					not header_regexp Cookie (?i)dsh-auth-
+				}
+				rewrite @needs_token_with_query /?{http.request.uri.query}&token={file./etc/caddy/dsh-token.txt}
 				rewrite @needs_token ?token={file./etc/caddy/dsh-token.txt}
 				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
 					import upstream_retry
@@ -307,10 +314,10 @@
 			Strict-Transport-Security "max-age=15552000; includeSubDomains"
 			-Via
 		}
-		@wrong_host not host {$SEARCH_HOST}
+		@wrong_host not host search.example.invalid
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
-			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$SEARCH_HOST}/>https://{$SEARCH_HOST}/</a> です。</p></body></html>" 400
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
 		}
 		handle /oauth2/* {
 			reverse_proxy 127.0.0.1:14181 {

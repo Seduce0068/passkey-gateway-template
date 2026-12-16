@@ -2,7 +2,7 @@ import { webcrypto } from "node:crypto";
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "./worker.js";
+import worker, { upstreamTimeoutMsForBody } from "./worker.js";
 
 function allowAllLimiter() {
   return {
@@ -16,7 +16,6 @@ function allowAllLimiter() {
 function makeEnv(overrides = {}) {
   return {
     UPSTREAM_URL: "http://127.0.0.1:18790/mcp",
-    ALLOWED_REDIRECT_ORIGINS: "https://client.example",
     UPSTREAM_HEADERS: JSON.stringify({ "X-Bridge-Token": "bridge-test-tok" }),
     ALLOWED_TOOLS: JSON.stringify(["pc.system_status", "pc.dsh_run_status"]),
     APPROVAL_CODE: "approve-123",
@@ -301,15 +300,12 @@ test("authorize and register reject fragment, userinfo, non-HTTPS remote, and un
   const okLoopback = await issueTokens(env, "http://127.0.0.1:8787/callback");
   assert.ok(okLoopback.access_token);
 
-  const unsetEnv = makeEnv({ ALLOWED_REDIRECT_ORIGINS: "" });
-  const unsetRes = await worker.fetch(
-    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb")}`),
-    unsetEnv,
-  );
-  assert.equal(unsetRes.status, 400);
+  const openEnv = makeEnv();
+  const openHttps = await issueTokens(openEnv, "https://any-client.example/cb");
+  assert.ok(openHttps.access_token);
   const openBadFrag = await worker.fetch(
-    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://client.example/cb#x")}`),
-    makeEnv(),
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb#x")}`),
+    openEnv,
   );
   assert.equal(openBadFrag.status, 400);
 });
@@ -736,4 +732,30 @@ test("M2M jti replay window is at least 180s to cover 120s lifetime plus 30s fut
 
   const second = await worker.fetch(makeReq(), env);
   assert.equal(second.status, 401);
+});
+
+test("upstream timeout: pc.dsh_ask tools/call gets a budget above the 90s upstream limit", () => {
+  const dshAsk = JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "pc.dsh_ask", arguments: { prompt: "hi" } },
+  });
+  assert.equal(upstreamTimeoutMsForBody(dshAsk), 100000);
+
+  const otherCall = JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "pc.system_status", arguments: {} },
+  });
+  assert.equal(upstreamTimeoutMsForBody(otherCall), 25000);
+
+  const list = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.equal(upstreamTimeoutMsForBody(list), 25000);
+  assert.equal(upstreamTimeoutMsForBody(""), 25000);
+  assert.equal(upstreamTimeoutMsForBody(undefined), 25000);
+  assert.equal(upstreamTimeoutMsForBody("not json"), 25000);
+
+  const batch = JSON.stringify([
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pc.dsh_ask", arguments: { prompt: "hi" } } },
+  ]);
+  assert.equal(upstreamTimeoutMsForBody(batch), 100000);
 });
