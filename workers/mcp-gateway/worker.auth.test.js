@@ -301,12 +301,15 @@ test("authorize and register reject fragment, userinfo, non-HTTPS remote, and un
   const okLoopback = await issueTokens(env, "http://127.0.0.1:8787/callback");
   assert.ok(okLoopback.access_token);
 
-  const openEnv = makeEnv();
-  const openHttps = await issueTokens(openEnv, "https://any-client.example/cb");
-  assert.ok(openHttps.access_token);
+  const unsetEnv = makeEnv({ ALLOWED_REDIRECT_ORIGINS: "" });
+  const unsetRes = await worker.fetch(
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb")}`),
+    unsetEnv,
+  );
+  assert.equal(unsetRes.status, 400);
   const openBadFrag = await worker.fetch(
-    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb#x")}`),
-    openEnv,
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://client.example/cb#x")}`),
+    makeEnv(),
   );
   assert.equal(openBadFrag.status, 400);
 });
