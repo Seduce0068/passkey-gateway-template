@@ -55,7 +55,6 @@ services:
     <<: *restricted
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
     pull_policy: never
-    ports: ["127.0.0.1:18080:4180"]
     env_file: ["./oauth2-proxy/oauth2-proxy.env"]
     command:
       - --provider=oidc
@@ -91,7 +90,7 @@ services:
     <<: *restricted
     image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
     pull_policy: never
-    ports: ["127.0.0.1:14111:1411"]
+    ports: ["127.0.0.1:18080:8080"]
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     volumes:
       - ./caddy/Caddyfile.staging:/etc/caddy/Caddyfile:ro
@@ -106,7 +105,6 @@ services:
     <<: *restricted
     image: docker.io/library/caddy:2.11.9@sha256:0c2243efcf437ab7f7a978f1027fcf0d4f9be8a75df27b1b3fbc5dbe0ffa8cf0
     pull_policy: never
-    ports: ["127.0.0.1:18080:4180"]
     command: ["caddy", "run", "--config", "/etc/caddy/upstream.Caddyfile", "--adapter", "caddyfile"]
     volumes: ["./caddy/upstream.Caddyfile:/etc/caddy/upstream.Caddyfile:ro"]
     # No published ports: only the private test network can reach the mock upstream.
