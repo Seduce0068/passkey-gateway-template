@@ -60,11 +60,11 @@ impl Fixture {
         fs::create_dir(&root).map_err(|e| e.to_string())?;
         set_mode(&root, 0o700)?;
         for (folder, filename) in [
-            ("pocket-id", "pocket-id.env.example"),
-            ("oauth2-proxy", "oauth2-proxy.env.example"),
+            ("register", "pocket-id.env.example"),
+            ("trial/oauth2-proxy", "oauth2-proxy.env.example"),
         ] {
             let directory = root.join(folder);
-            fs::create_dir(&directory).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
             set_mode(&directory, 0o700)?;
             fs::copy(base.join(folder).join(filename), directory.join(filename))
                 .map_err(|e| e.to_string())?;
@@ -77,11 +77,11 @@ impl Fixture {
     }
 
     fn pocket(&self) -> PathBuf {
-        self.root.join("pocket-id").join("pocket-id.env")
+        self.root.join("register").join("pocket-id.env")
     }
 
     fn proxy(&self) -> PathBuf {
-        self.root.join("oauth2-proxy").join("oauth2-proxy.env")
+        self.root.join("trial/oauth2-proxy").join("oauth2-proxy.env")
     }
 
     fn prepare(&self) -> Output {
@@ -277,8 +277,8 @@ fn test_parent_symlink_is_rejected() -> Result<(), String> {
     let fixture = Fixture::new()?;
     let outside = fixture.root.join("outside");
     fs::create_dir(&outside).map_err(|e| e.to_string())?;
-    fs::remove_dir_all(fixture.root.join("pocket-id")).map_err(|e| e.to_string())?;
-    symlink(&outside, fixture.root.join("pocket-id")).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(fixture.root.join("register")).map_err(|e| e.to_string())?;
+    symlink(&outside, fixture.root.join("register")).map_err(|e| e.to_string())?;
     expect_unsafe(&fixture.prepare())?;
     let entries = fs::read_dir(&outside)
         .map_err(|e| e.to_string())?

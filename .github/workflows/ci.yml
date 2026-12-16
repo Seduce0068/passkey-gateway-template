@@ -39,6 +39,9 @@ jobs:
           mapfile -t files < <(git ls-files '*.sh')
           shellcheck -S warning "${files[@]}"
 
+      - name: staging_env credential tests
+        run: python3 scripts/test_staging_env.py
+
   worker-auth:
     runs-on: ubuntu-latest
     steps:
