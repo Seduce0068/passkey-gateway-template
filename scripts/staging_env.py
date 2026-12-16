@@ -31,7 +31,7 @@ def check_directory(path: Path) -> None:
         raise UnsafeState("configuration parent must be an existing real directory")
     info = path.stat()
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
-        raise UnsafeState("configuration directory must be user-owned and not writable by others")
+        raise UnsafeState("configuration directory must be user-owned and not writable by others (chmod 700 <directory>)")
 
 
 def check_private_file(path: Path) -> None:
@@ -89,8 +89,8 @@ def prepare(root: Path) -> list[str]:
     plans: list[tuple[Path, str]] = []
     messages: list[str] = []
     for directory, name, field in (
-        ("pocket-id", "pocket-id.env", "ENCRYPTION_KEY"),
-        ("oauth2-proxy", "oauth2-proxy.env", "OAUTH2_PROXY_COOKIE_SECRET"),
+        ("register", "pocket-id.env", "ENCRYPTION_KEY"),
+        ("trial/oauth2-proxy", "oauth2-proxy.env", "OAUTH2_PROXY_COOKIE_SECRET"),
     ):
         parent = root / directory
         check_directory(parent)

@@ -300,7 +300,7 @@ async function checkRate(env, ip) {
     const res = await stub.fetch("https://rate/check?limit=120&window=10000");
     return (await res.json()).allowed;
   } catch {
-    return true;
+    return false;
   }
 }
 

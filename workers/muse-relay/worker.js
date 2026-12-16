@@ -70,7 +70,7 @@ export default {
       return new Response("unauthorized", { status: 401 });
     }
 
-    const readOnly = env.ALLOW_WRITE === "false";
+    const readOnly = env.ALLOW_WRITE !== "true";
     const method = request.method;
     const allowed = readOnly
       ? ["GET", "HEAD"]

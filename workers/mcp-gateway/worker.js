@@ -264,7 +264,8 @@ function isAllowedRedirectUri(rawUri, env) {
   if (allowedOrigins !== null) {
     return allowedOrigins.has(parsed.origin);
   }
-  return true;
+  // ALLOWED_REDIRECT_ORIGINS 未設定時は既定で許可しない（fail-closed）。
+  return false;
 }
 
 function json(body, status = 200, headers = {}) {

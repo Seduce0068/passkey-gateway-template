@@ -81,7 +81,7 @@
 		-Via
 	}
 
-	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} search.example.invalid
+	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} {$SEARCH_HOST}
 	handle @wrong_host_agent {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$PUBLIC_HOST:invalid.invalid}/>https://{$PUBLIC_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$PUBLIC_HOST:invalid.invalid}/</p></body></html>" 400
@@ -128,8 +128,8 @@
 		}
 	}
 
-	# search.example.invalid（RustXNG）は専用ゲートへ。認証は 18891 側で行う。
-	@search_host host search.example.invalid
+	# {$SEARCH_HOST}（RustXNG）は専用ゲートへ。認証は 18891 側で行う。
+	@search_host host {$SEARCH_HOST}
 	handle @search_host {
 		reverse_proxy 127.0.0.1:18891 {
 				transport http {
