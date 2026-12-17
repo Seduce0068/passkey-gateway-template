@@ -24,3 +24,18 @@ inbox/
 trial/oauth2-proxy/allowed-users-code.txt
 trial/oauth2-proxy/allowed-users.staging.local.txt
 trial/caddy/*.bak*
+# Node / Wrangler / local env & secret files
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+secrets/
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+.wrangler/
+node_modules/
+.DS_Store
