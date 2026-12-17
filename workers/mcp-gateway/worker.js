@@ -20,12 +20,21 @@ function logReject(reason, detail = {}) {
   console.warn(JSON.stringify({ event: "mcp_gateway_reject", reason, ...detail }));
 }
 
-function timingSafeEqualStr(a, b) {
+async function timingSafeEqualStr(a, b) {
   const sa = String(a || "");
   const sb = String(b || "");
-  if (!sa || !sb || sa.length !== sb.length) return false;
+  if (!sa || !sb) return false;
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(sa)),
+    crypto.subtle.digest("SHA-256", enc.encode(sb)),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(da, db);
+  }
+  const left = new Uint8Array(da);
+  const right = new Uint8Array(db);
   let diff = 0;
-  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
   return diff === 0;
 }
 
@@ -264,7 +273,8 @@ function isAllowedRedirectUri(rawUri, env) {
   if (allowedOrigins !== null) {
     return allowedOrigins.has(parsed.origin);
   }
-  return true;
+  // ALLOWED_REDIRECT_ORIGINS 未設定時は既定で許可しない（fail-closed）。
+  return false;
 }
 
 function json(body, status = 200, headers = {}) {
@@ -409,6 +419,7 @@ const AUTH_RATE_WINDOW_MS = 5 * 60_000;
 const M2M_RATE_LIMIT = 30;
 const M2M_RATE_WINDOW_MS = 60_000;
 const M2M_JTI_WINDOW_MS = 180_000; // >= 120s max lifetime + 30s iat skew
+const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const IDEMPOTENT_MCP_METHODS = new Set([
   "initialize",
   "notifications/initialized",
@@ -626,18 +637,20 @@ export default {
         logReject("authorize_rate_limited");
         return new Response("too many authorization attempts", { status: 429 });
       }
-      if (!env.APPROVAL_CODE || !timingSafeEqualStr(params.approval, env.APPROVAL_CODE)) return authorizePage(params, "承認コードが違います");
+      if (!env.APPROVAL_CODE || !(await timingSafeEqualStr(params.approval, env.APPROVAL_CODE))) return authorizePage(params, "承認コードが違います");
       if (params.response_type !== "code" || !isAllowedRedirectUri(params.redirect_uri, env) || !params.code_challenge) {
         logReject("invalid_authorize_request");
         return new Response("invalid request", { status: 400 });
       }
+      const codeJti = b64url(crypto.getRandomValues(new Uint8Array(16)));
       const code = await signToken(env.TOKEN_SECRET, {
         t: "code",
         v: tokVer,
+        jti: codeJti,
         cid: params.client_id,
         ru: params.redirect_uri,
         cc: params.code_challenge,
-        exp: Date.now() + 5 * 60 * 1000,
+        exp: Date.now() + AUTH_CODE_TTL_MS,
       });
       const to = new URL(params.redirect_uri);
       to.searchParams.set("code", code);
@@ -659,12 +672,17 @@ export default {
       if (grant === "authorization_code") {
         const payload = await verifyToken(secret, form.get("code"), tokVer);
         if (!payload || payload.t !== "code") return json({ error: "invalid_grant" }, 400);
+        if (typeof payload.jti !== "string" || payload.jti.length < 8) return json({ error: "invalid_grant" }, 400);
         if (payload.cid !== form.get("client_id")) return json({ error: "invalid_grant" }, 400);
         if (payload.ru !== form.get("redirect_uri")) return json({ error: "invalid_grant" }, 400);
         const codeVerifier = String(form.get("code_verifier") || "");
         if (!codeVerifier) return json({ error: "invalid_grant" }, 400);
         const digest = b64url(await crypto.subtle.digest("SHA-256", enc.encode(codeVerifier)));
-        if (!timingSafeEqualStr(digest, payload.cc)) return json({ error: "invalid_grant" }, 400);
+        if (!(await timingSafeEqualStr(digest, payload.cc))) return json({ error: "invalid_grant" }, 400);
+        if (!(await checkRate(env, `code:${payload.jti}`, { limit: 1, windowMs: AUTH_CODE_TTL_MS, failClosed: true }))) {
+          logReject("auth_code_replayed");
+          return json({ error: "invalid_grant" }, 400);
+        }
         const now = Date.now();
         const ttlSecs = accessTokenTtlSecs(env);
         const absExp = now + maxRefreshAgeMs(env);
@@ -803,7 +821,7 @@ export default {
       if (!env.CLI_TOKEN && !hasM2m) return new Response("not found", { status: 404 });
       const auth = request.headers.get("Authorization") || "";
       const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-      const staticOk = Boolean(env.CLI_TOKEN && timingSafeEqualStr(token, env.CLI_TOKEN));
+      const staticOk = Boolean(env.CLI_TOKEN && (await timingSafeEqualStr(token, env.CLI_TOKEN)));
       const oauthPayload = !staticOk && token ? await verifyToken(env.TOKEN_SECRET, token, tokVer) : null;
       const oauthOk = Boolean(oauthPayload && oauthPayload.t === "at" && oauthPayload.m2m === true);
       if (!staticOk && !oauthOk) {

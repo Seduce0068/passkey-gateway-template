@@ -1,0 +1,8 @@
+{
+  "name": "passkey-gateway-template",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test workers/memory-mcp/worker.auth.test.js workers/muse-relay/worker.auth.test.js workers/mcp-gateway/worker.auth.test.js"
+  }
+}

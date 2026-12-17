@@ -16,6 +16,7 @@ function allowAllLimiter() {
 function makeEnv(overrides = {}) {
   return {
     UPSTREAM_URL: "http://127.0.0.1:18790/mcp",
+    ALLOWED_REDIRECT_ORIGINS: "https://client.example",
     UPSTREAM_HEADERS: JSON.stringify({ "X-Bridge-Token": "bridge-test-tok" }),
     ALLOWED_TOOLS: JSON.stringify(["pc.system_status", "pc.dsh_run_status"]),
     APPROVAL_CODE: "approve-123",
@@ -300,12 +301,15 @@ test("authorize and register reject fragment, userinfo, non-HTTPS remote, and un
   const okLoopback = await issueTokens(env, "http://127.0.0.1:8787/callback");
   assert.ok(okLoopback.access_token);
 
-  const openEnv = makeEnv();
-  const openHttps = await issueTokens(openEnv, "https://any-client.example/cb");
-  assert.ok(openHttps.access_token);
+  const unsetEnv = makeEnv({ ALLOWED_REDIRECT_ORIGINS: "" });
+  const unsetRes = await worker.fetch(
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb")}`),
+    unsetEnv,
+  );
+  assert.equal(unsetRes.status, 400);
   const openBadFrag = await worker.fetch(
-    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://any-client.example/cb#x")}`),
-    openEnv,
+    new Request(`https://gw.example/authorize?redirect_uri=${encodeURIComponent("https://client.example/cb#x")}`),
+    makeEnv(),
   );
   assert.equal(openBadFrag.status, 400);
 });
@@ -758,4 +762,53 @@ test("upstream timeout: pc.dsh_ask tools/call gets a budget above the 90s upstre
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pc.dsh_ask", arguments: { prompt: "hi" } } },
   ]);
   assert.equal(upstreamTimeoutMsForBody(batch), 100000);
+});
+
+test("authorization_code cannot be replayed on /token", async () => {
+  const counts = new Map();
+  const countingLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async (urlStr) => {
+        const u = new URL(urlStr);
+        const limit = Number(u.searchParams.get("limit") || 120);
+        const next = (counts.get(name) || 0) + 1;
+        counts.set(name, next);
+        return Response.json({ allowed: next <= limit });
+      },
+    }),
+  };
+  const env = makeEnv({ RATE_LIMITER: countingLimiter });
+  const verifier = "replay-pkce-verifier-0123456789abcdef";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+
+  const authForm = new FormData();
+  authForm.set("approval", env.APPROVAL_CODE);
+  authForm.set("response_type", "code");
+  authForm.set("client_id", "mcp-client-1");
+  authForm.set("redirect_uri", "https://client.example/cb");
+  authForm.set("code_challenge", challenge);
+
+  const authRes = await worker.fetch(new Request("https://gw.example/authorize", { method: "POST", body: authForm }), env);
+  assert.equal(authRes.status, 302);
+  const code = new URL(authRes.headers.get("location")).searchParams.get("code");
+  assert.ok(code);
+
+  const makeTokenReq = () => {
+    const f = new FormData();
+    f.set("grant_type", "authorization_code");
+    f.set("code", code);
+    f.set("client_id", "mcp-client-1");
+    f.set("redirect_uri", "https://client.example/cb");
+    f.set("code_verifier", verifier);
+    return new Request("https://gw.example/token", { method: "POST", body: f });
+  };
+
+  const first = await worker.fetch(makeTokenReq(), env);
+  assert.equal(first.status, 200);
+
+  const second = await worker.fetch(makeTokenReq(), env);
+  assert.equal(second.status, 400);
+  assert.equal((await second.json()).error, "invalid_grant");
 });
