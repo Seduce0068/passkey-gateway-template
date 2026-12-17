@@ -214,7 +214,7 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
     logReject("m2m_jwt_missing_exp_iat");
     return null;
   }
-  if (nowSec > payload.exp || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
+  if (nowSec > payload.exp || payload.exp <= payload.iat || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
     logReject("m2m_jwt_lifetime_invalid");
     return null;
   }
@@ -462,7 +462,32 @@ function upstreamTargetUrl(env, search = "") {
   return base + search;
 }
 
-async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries = 2, fetcher = fetch } = {}) {
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 25000;
+const LONG_UPSTREAM_TIMEOUT_MS = 100000;
+const LONG_RUNNING_TOOL_NAMES = new Set(["pc.dsh_ask"]);
+
+// INVARIANT: pc.dsh_ask は上流 (pc-bridge-mcp) で最大 90 秒かかる同期実行のため、
+// ゲートウェイ側の上限はそれを上回る必要がある。25 秒のままでは AbortSignal が
+// upstream fetch を打ち切り、クライアントには 502 として見える。
+export function upstreamTimeoutMsForBody(bodyText) {
+  if (!bodyText) return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  try {
+    const parsed = JSON.parse(bodyText);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const longRunning = items.some(
+      (m) => m?.method === "tools/call" && LONG_RUNNING_TOOL_NAMES.has(m?.params?.name),
+    );
+    return longRunning ? LONG_UPSTREAM_TIMEOUT_MS : DEFAULT_UPSTREAM_TIMEOUT_MS;
+  } catch {
+    return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  }
+}
+
+async function fetchUpstreamWithRetry(
+  url,
+  init,
+  { idempotent = false, retries = 2, timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS, fetcher = fetch } = {},
+) {
   const maxAttempts = idempotent ? 1 + retries : 1;
   let lastErr = null;
   let lastResp = null;
@@ -471,7 +496,7 @@ async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries =
       await new Promise((r) => setTimeout(r, 250 * attempt));
     }
     try {
-      const reqInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(25000) };
+      const reqInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) };
       const resp = await fetcher(url, reqInit);
       if (!idempotent || (resp.status !== 502 && resp.status !== 503 && resp.status !== 504)) {
         if (lastResp) await lastResp.body?.cancel().catch(() => {});
@@ -480,6 +505,7 @@ async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries =
       if (lastResp) await lastResp.body?.cancel().catch(() => {});
       lastResp = resp;
     } catch (err) {
+      if (err?.name === "TimeoutError") logReject("upstream_timeout", { timeout_ms: timeoutMs });
       lastErr = err;
     }
   }
@@ -500,7 +526,11 @@ async function callUpstreamMcpRpc(env, rpcBody) {
     const upstream = await fetchUpstreamWithRetry(
       upstreamTargetUrl(env),
       { method: "POST", headers, body: bodyText },
-      { idempotent: isIdempotentMcpPayload(bodyText), fetcher: upstreamFetcher(env) },
+      {
+        idempotent: isIdempotentMcpPayload(bodyText),
+        timeoutMs: upstreamTimeoutMsForBody(bodyText),
+        fetcher: upstreamFetcher(env),
+      },
     );
     const ctype = upstream.headers.get("content-type") || "";
     const text = await upstream.text();
@@ -586,7 +616,17 @@ export default {
     }
 
     if (url.pathname === "/authorize") {
-      const params = request.method === "POST" ? Object.fromEntries(await request.formData()) : Object.fromEntries(url.searchParams);
+      let params;
+      if (request.method === "POST") {
+        try {
+          params = Object.fromEntries(await request.formData());
+        } catch {
+          logReject("invalid_authorize_form");
+          return new Response("invalid request", { status: 400 });
+        }
+      } else {
+        params = Object.fromEntries(url.searchParams);
+      }
       if (params.redirect_uri && !isAllowedRedirectUri(params.redirect_uri, env)) {
         logReject("invalid_redirect_uri", { path: "/authorize", method: request.method });
         return new Response("invalid redirect_uri", { status: 400 });
@@ -624,6 +664,7 @@ export default {
       try {
         form = await request.formData();
       } catch {
+        logReject("invalid_token_form");
         return json({ error: "invalid_request" }, 400);
       }
       const grant = form.get("grant_type");
@@ -634,8 +675,10 @@ export default {
         if (typeof payload.jti !== "string" || payload.jti.length < 8) return json({ error: "invalid_grant" }, 400);
         if (payload.cid !== form.get("client_id")) return json({ error: "invalid_grant" }, 400);
         if (payload.ru !== form.get("redirect_uri")) return json({ error: "invalid_grant" }, 400);
-        const digest = b64url(await crypto.subtle.digest("SHA-256", enc.encode(String(form.get("code_verifier") || ""))));
-        if (digest !== payload.cc) return json({ error: "invalid_grant" }, 400);
+        const codeVerifier = String(form.get("code_verifier") || "");
+        if (!codeVerifier) return json({ error: "invalid_grant" }, 400);
+        const digest = b64url(await crypto.subtle.digest("SHA-256", enc.encode(codeVerifier)));
+        if (!(await timingSafeEqualStr(digest, payload.cc))) return json({ error: "invalid_grant" }, 400);
         if (!(await checkRate(env, `code:${payload.jti}`, { limit: 1, windowMs: AUTH_CODE_TTL_MS, failClosed: true }))) {
           logReject("auth_code_replayed");
           return json({ error: "invalid_grant" }, 400);
@@ -755,6 +798,7 @@ export default {
       try {
         upstream = await fetchUpstreamWithRetry(upstreamTargetUrl(env, url.search), init, {
           idempotent,
+          timeoutMs: upstreamTimeoutMsForBody(init.body),
           fetcher: upstreamFetcher(env),
         });
       } catch {

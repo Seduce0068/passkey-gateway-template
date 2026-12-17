@@ -47,7 +47,7 @@ services:
       - --cookie-name=dsh-passkey-agent
       # search.example.invalid（RustXNG）でも同じセッションを使うため、
       # ゾーン全体に Cookie を配る。redirect URL は app のまま（IdP 登録済み）。
-      - --cookie-domain=${COOKIE_DOMAIN:-.example.invalid}
+      - --cookie-domain=.example.invalid
       - --cookie-secure=true
       - --cookie-httponly=true
       - --cookie-samesite=none
@@ -56,7 +56,7 @@ services:
       - --scope=openid email profile offline_access
       - --redirect-url=https://${PUBLIC_HOST:?}/oauth2/callback
       - --whitelist-domain=${PUBLIC_HOST:?}
-      - --whitelist-domain=${SEARCH_HOST:-search.example.invalid}
+      - --whitelist-domain=search.example.invalid
       - --request-logging=false
       - --auth-logging=true
     volumes:
@@ -148,9 +148,9 @@ services:
     volumes:
       - ./caddy/Caddyfile.gate:/etc/caddy/Caddyfile:ro
       - ./caddy/dsh-token.txt:/etc/caddy/dsh-token.txt:ro
-      - ${PC_BRIDGE_TOKEN_FILE:?PC_BRIDGE_TOKEN_FILE is required}:/etc/caddy/pc-bridge-token.txt:ro
-      - ${ARCH_TIER0_DIR:-./arch/tier0}:/srv/arch/tier0:ro
-      - ${ARCH_TIER1_DIR:-./arch/tier1}:/srv/arch/tier1:ro
+      - ${PC_BRIDGE_TOKEN_FILE:-${HOME}/.config/cloudflare/pc-bridge-token}:/etc/caddy/pc-bridge-token.txt:ro
+      - ${ARCH_TIER0_DIR:-${HOME}/.agents/docs/architecture}:/srv/arch/tier0:ro
+      - ${ARCH_TIER1_DIR:-${HOME}/agent-hub/architecture}:/srv/arch/tier1:ro
     env_file:
       - ./caddy/caddy.env
       - ../site.env

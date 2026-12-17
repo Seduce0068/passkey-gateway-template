@@ -2,7 +2,7 @@ import { webcrypto } from "node:crypto";
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "./worker.js";
+import worker, { upstreamTimeoutMsForBody } from "./worker.js";
 
 function allowAllLimiter() {
   return {
@@ -736,6 +736,32 @@ test("M2M jti replay window is at least 180s to cover 120s lifetime plus 30s fut
 
   const second = await worker.fetch(makeReq(), env);
   assert.equal(second.status, 401);
+});
+
+test("upstream timeout: pc.dsh_ask tools/call gets a budget above the 90s upstream limit", () => {
+  const dshAsk = JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "pc.dsh_ask", arguments: { prompt: "hi" } },
+  });
+  assert.equal(upstreamTimeoutMsForBody(dshAsk), 100000);
+
+  const otherCall = JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "pc.system_status", arguments: {} },
+  });
+  assert.equal(upstreamTimeoutMsForBody(otherCall), 25000);
+
+  const list = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.equal(upstreamTimeoutMsForBody(list), 25000);
+  assert.equal(upstreamTimeoutMsForBody(""), 25000);
+  assert.equal(upstreamTimeoutMsForBody(undefined), 25000);
+  assert.equal(upstreamTimeoutMsForBody("not json"), 25000);
+
+  const batch = JSON.stringify([
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pc.dsh_ask", arguments: { prompt: "hi" } } },
+  ]);
+  assert.equal(upstreamTimeoutMsForBody(batch), 100000);
 });
 
 test("authorization_code cannot be replayed on /token", async () => {
