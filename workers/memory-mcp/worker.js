@@ -2,12 +2,23 @@
 // 認証: Authorization: Bearer <MEMORY_TOKEN>
 const TOKEN_HEADER = "Authorization";
 
-function timingSafeEqualStr(a, b) {
+const encoder = new TextEncoder();
+
+async function timingSafeEqualStr(a, b) {
   const sa = String(a || "");
   const sb = String(b || "");
-  if (!sa || !sb || sa.length !== sb.length) return false;
+  if (!sa || !sb) return false;
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(sa)),
+    crypto.subtle.digest("SHA-256", encoder.encode(sb)),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(da, db);
+  }
+  const left = new Uint8Array(da);
+  const right = new Uint8Array(db);
   let diff = 0;
-  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
   return diff === 0;
 }
 
@@ -365,17 +376,29 @@ export default {
 
     const auth = request.headers.get(TOKEN_HEADER) || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!env.MEMORY_TOKEN || !timingSafeEqualStr(token, env.MEMORY_TOKEN)) {
+    if (!env.MEMORY_TOKEN || !(await timingSafeEqualStr(token, env.MEMORY_TOKEN))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
         headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" },
       });
     }
 
-    const body = await request.json();
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response(JSON.stringify(jsonRpcError(null, -32700, "parse error")), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     const messages = Array.isArray(body) ? body : [body];
     const out = [];
     for (const m of messages) {
+      if (!m || typeof m !== "object" || Array.isArray(m)) {
+        out.push(jsonRpcError(null, -32600, "invalid request"));
+        continue;
+      }
       const res = await handle(m, env);
       if (res) out.push(res);
     }

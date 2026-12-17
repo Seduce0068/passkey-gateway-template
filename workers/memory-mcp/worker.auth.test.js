@@ -2,6 +2,8 @@
 // Run with: node --test workers/memory-mcp/worker.auth.test.js
 // These tests mock Cloudflare Workers globals and never contact external services.
 
+import { webcrypto } from "node:crypto";
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -87,6 +89,30 @@ test("memory-mcp accepts valid Bearer token", async () => {
     env,
   );
   assert.equal(res.status, 200);
+});
+
+test("memory-mcp returns JSON-RPC parse error on malformed JSON", async () => {
+  const req = {
+    ...request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+    json: async () => {
+      throw new SyntaxError("Unexpected end of JSON input");
+    },
+  };
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.equal(body.error.code, -32700);
+});
+
+test("memory-mcp returns invalid request error for non-object JSON-RPC message", async () => {
+  const req = {
+    ...request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+    json: async () => null,
+  };
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.error.code, -32600);
 });
 
 test.after(() => {
