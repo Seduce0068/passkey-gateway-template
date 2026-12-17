@@ -22,6 +22,7 @@ zid=$(curl -sS -H "Authorization: Bearer $key" "https://api.cloudflare.com/clien
 [ -n "$zid" ] || { echo "zone id unavailable" >&2; exit 1; }
 
 meta=$(mktemp)
+trap 'rm -f "$meta"' EXIT
 jq -n --arg t "$MEMORY_TOKEN" \
 	'{main_module:"worker.js", compatibility_date:"2026-11-01",
 	  observability:{enabled:true, head_sampling_rate:1},
