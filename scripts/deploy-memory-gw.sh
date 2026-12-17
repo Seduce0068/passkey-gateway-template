@@ -35,7 +35,6 @@ zid=$(curl -sS -H "Authorization: Bearer $key" "https://api.cloudflare.com/clien
 [ -n "$zid" ] || { echo "zone id unavailable" >&2; exit 1; }
 
 meta=$(mktemp)
-trap 'rm -f "$meta"' EXIT
 jq -n --arg url "https://memory-mcp.example.invalid/mcp" --arg hd "$headers" --arg tl "$tools" \
 	--arg ac "$APPROVAL_CODE" --arg ts "$TOKEN_SECRET" \
 	'{main_module:"worker.js", compatibility_date:"2026-11-01",

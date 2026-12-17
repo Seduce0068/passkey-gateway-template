@@ -20,22 +20,43 @@ function logReject(reason, detail = {}) {
   console.warn(JSON.stringify({ event: "mcp_gateway_reject", reason, ...detail }));
 }
 
-async function timingSafeEqualStr(a, b) {
+function timingSafeEqualStr(a, b) {
   const sa = String(a || "");
   const sb = String(b || "");
-  if (!sa || !sb) return false;
-  const [da, db] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(sa)),
-    crypto.subtle.digest("SHA-256", enc.encode(sb)),
-  ]);
-  if (typeof crypto.subtle.timingSafeEqual === "function") {
-    return crypto.subtle.timingSafeEqual(da, db);
+  const maxLen = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (i < sa.length ? sa.charCodeAt(i) : 0) ^ (i < sb.length ? sb.charCodeAt(i) : 0);
   }
-  const left = new Uint8Array(da);
-  const right = new Uint8Array(db);
-  let diff = 0;
-  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
-  return diff === 0;
+  return Boolean(sa && sb) && diff === 0;
+}
+
+function parseAllowedTools(env) {
+  try {
+    const parsed = JSON.parse(env?.ALLOWED_TOOLS || "[]");
+    if (!Array.isArray(parsed)) {
+      logReject("invalid_allowed_tools");
+      return new Set();
+    }
+    return new Set(parsed.filter((item) => typeof item === "string"));
+  } catch {
+    logReject("invalid_allowed_tools");
+    return new Set();
+  }
+}
+
+function parseUpstreamHeaders(env) {
+  try {
+    const parsed = JSON.parse(env?.UPSTREAM_HEADERS || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      logReject("invalid_upstream_headers");
+      return null;
+    }
+    return parsed;
+  } catch {
+    logReject("invalid_upstream_headers");
+    return null;
+  }
 }
 
 function b64url(bytes) {
@@ -75,11 +96,17 @@ async function signToken(secret, payload) {
 }
 
 async function verifyToken(secret, token, expectedVersion) {
+  if (!secret || typeof secret !== "string") {
+    logReject("missing_token_secret");
+    return null;
+  }
   if (!expectedVersion || typeof expectedVersion !== "string") {
     logReject("missing_expected_token_version");
     return null;
   }
-  const [body, sig] = String(token || "").split(".");
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
   if (!body || !sig) return null;
   const expect = await hmac(secret, body);
   if (expect.length !== sig.length) return null;
@@ -88,11 +115,16 @@ async function verifyToken(secret, token, expectedVersion) {
   if (diff !== 0) return null;
   try {
     const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
+    if (!payload || typeof payload !== "object") return null;
     const now = Date.now();
-    if (payload.exp && now > payload.exp) return null;
-    if (payload.abs_exp && now > payload.abs_exp) {
-      logReject("token_abs_exp_exceeded", { type: payload.t || "unknown" });
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || now > payload.exp) {
       return null;
+    }
+    if (payload.abs_exp !== undefined) {
+      if (typeof payload.abs_exp !== "number" || !Number.isFinite(payload.abs_exp) || now > payload.abs_exp) {
+        logReject("token_abs_exp_exceeded", { type: payload.t || "unknown" });
+        return null;
+      }
     }
     if (!isTokenVersionValid(payload, expectedVersion)) {
       logReject("token_version_mismatch", { type: payload.t || "unknown", expected: expectedVersion });
@@ -214,7 +246,7 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
     logReject("m2m_jwt_missing_exp_iat");
     return null;
   }
-  if (nowSec > payload.exp || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
+  if (nowSec > payload.exp || payload.exp <= payload.iat || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
     logReject("m2m_jwt_lifetime_invalid");
     return null;
   }
@@ -411,15 +443,16 @@ function parseMcpRpcResponse(text, contentType) {
   }
 }
 
+const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_ACCESS_TOKEN_TTL_SECS = 86400; // 24h (avoids 1h mid-session MCP disconnects)
 const REFRESH_TOKEN_TTL_MS = 30 * 86400_000;
+const TOKEN_NO_STORE_HEADERS = { "Cache-Control": "no-store", Pragma: "no-cache" };
 const DEFAULT_MAX_REFRESH_AGE_DAYS = 90;
 const AUTH_RATE_LIMIT = 10;
 const AUTH_RATE_WINDOW_MS = 5 * 60_000;
 const M2M_RATE_LIMIT = 30;
 const M2M_RATE_WINDOW_MS = 60_000;
 const M2M_JTI_WINDOW_MS = 180_000; // >= 120s max lifetime + 30s iat skew
-const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const IDEMPOTENT_MCP_METHODS = new Set([
   "initialize",
   "notifications/initialized",
@@ -462,7 +495,32 @@ function upstreamTargetUrl(env, search = "") {
   return base + search;
 }
 
-async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries = 2, fetcher = fetch } = {}) {
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 25000;
+const LONG_UPSTREAM_TIMEOUT_MS = 100000;
+const LONG_RUNNING_TOOL_NAMES = new Set(["pc.dsh_ask"]);
+
+// INVARIANT: pc.dsh_ask は上流 (pc-bridge-mcp) で最大 90 秒かかる同期実行のため、
+// ゲートウェイ側の上限はそれを上回る必要がある。25 秒のままでは AbortSignal が
+// upstream fetch を打ち切り、クライアントには 502 として見える。
+export function upstreamTimeoutMsForBody(bodyText) {
+  if (!bodyText) return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  try {
+    const parsed = JSON.parse(bodyText);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const longRunning = items.some(
+      (m) => m?.method === "tools/call" && LONG_RUNNING_TOOL_NAMES.has(m?.params?.name),
+    );
+    return longRunning ? LONG_UPSTREAM_TIMEOUT_MS : DEFAULT_UPSTREAM_TIMEOUT_MS;
+  } catch {
+    return DEFAULT_UPSTREAM_TIMEOUT_MS;
+  }
+}
+
+async function fetchUpstreamWithRetry(
+  url,
+  init,
+  { idempotent = false, retries = 2, timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS, fetcher = fetch } = {},
+) {
   const maxAttempts = idempotent ? 1 + retries : 1;
   let lastErr = null;
   let lastResp = null;
@@ -471,7 +529,7 @@ async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries =
       await new Promise((r) => setTimeout(r, 250 * attempt));
     }
     try {
-      const reqInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(25000) };
+      const reqInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) };
       const resp = await fetcher(url, reqInit);
       if (!idempotent || (resp.status !== 502 && resp.status !== 503 && resp.status !== 504)) {
         if (lastResp) await lastResp.body?.cancel().catch(() => {});
@@ -480,6 +538,7 @@ async function fetchUpstreamWithRetry(url, init, { idempotent = false, retries =
       if (lastResp) await lastResp.body?.cancel().catch(() => {});
       lastResp = resp;
     } catch (err) {
+      if (err?.name === "TimeoutError") logReject("upstream_timeout", { timeout_ms: timeoutMs });
       lastErr = err;
     }
   }
@@ -492,15 +551,23 @@ async function callUpstreamMcpRpc(env, rpcBody) {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   });
-  for (const [k, v] of Object.entries(JSON.parse(env.UPSTREAM_HEADERS || "{}"))) {
-    headers.set(k, v);
+  const upstreamHeaders = parseUpstreamHeaders(env);
+  if (!upstreamHeaders) {
+    return { status: 500, parsed: null };
+  }
+  for (const [k, v] of Object.entries(upstreamHeaders)) {
+    headers.set(k, String(v));
   }
   const bodyText = JSON.stringify(rpcBody);
   try {
     const upstream = await fetchUpstreamWithRetry(
       upstreamTargetUrl(env),
       { method: "POST", headers, body: bodyText },
-      { idempotent: isIdempotentMcpPayload(bodyText), fetcher: upstreamFetcher(env) },
+      {
+        idempotent: isIdempotentMcpPayload(bodyText),
+        timeoutMs: upstreamTimeoutMsForBody(bodyText),
+        fetcher: upstreamFetcher(env),
+      },
     );
     const ctype = upstream.headers.get("content-type") || "";
     const text = await upstream.text();
@@ -586,7 +653,17 @@ export default {
     }
 
     if (url.pathname === "/authorize") {
-      const params = request.method === "POST" ? Object.fromEntries(await request.formData()) : Object.fromEntries(url.searchParams);
+      let params;
+      if (request.method === "POST") {
+        try {
+          params = Object.fromEntries(await request.formData());
+        } catch {
+          logReject("invalid_authorize_form");
+          return new Response("invalid request", { status: 400 });
+        }
+      } else {
+        params = Object.fromEntries(url.searchParams);
+      }
       if (params.redirect_uri && !isAllowedRedirectUri(params.redirect_uri, env)) {
         logReject("invalid_redirect_uri", { path: "/authorize", method: request.method });
         return new Response("invalid redirect_uri", { status: 400 });
@@ -597,16 +674,21 @@ export default {
         logReject("authorize_rate_limited");
         return new Response("too many authorization attempts", { status: 429 });
       }
-      if (!env.APPROVAL_CODE || !(await timingSafeEqualStr(params.approval, env.APPROVAL_CODE))) return authorizePage(params, "承認コードが違います");
-      if (params.response_type !== "code" || !isAllowedRedirectUri(params.redirect_uri, env) || !params.code_challenge) {
+      if (!env.APPROVAL_CODE || !timingSafeEqualStr(params.approval, env.APPROVAL_CODE)) return authorizePage(params, "承認コードが違います");
+      if (
+        params.response_type !== "code" ||
+        !params.client_id ||
+        !isAllowedRedirectUri(params.redirect_uri, env) ||
+        !params.code_challenge ||
+        (params.code_challenge_method && params.code_challenge_method !== "S256")
+      ) {
         logReject("invalid_authorize_request");
         return new Response("invalid request", { status: 400 });
       }
-      const codeJti = b64url(crypto.getRandomValues(new Uint8Array(16)));
       const code = await signToken(env.TOKEN_SECRET, {
         t: "code",
         v: tokVer,
-        jti: codeJti,
+        jti: crypto.randomUUID(),
         cid: params.client_id,
         ru: params.redirect_uri,
         cc: params.code_challenge,
@@ -624,38 +706,48 @@ export default {
       try {
         form = await request.formData();
       } catch {
+        logReject("invalid_token_form");
         return json({ error: "invalid_request" }, 400);
       }
       const grant = form.get("grant_type");
       const secret = env.TOKEN_SECRET;
       if (grant === "authorization_code") {
         const payload = await verifyToken(secret, form.get("code"), tokVer);
-        if (!payload || payload.t !== "code") return json({ error: "invalid_grant" }, 400);
-        if (typeof payload.jti !== "string" || payload.jti.length < 8) return json({ error: "invalid_grant" }, 400);
-        if (payload.cid !== form.get("client_id")) return json({ error: "invalid_grant" }, 400);
-        if (payload.ru !== form.get("redirect_uri")) return json({ error: "invalid_grant" }, 400);
-        const digest = b64url(await crypto.subtle.digest("SHA-256", enc.encode(String(form.get("code_verifier") || ""))));
-        if (digest !== payload.cc) return json({ error: "invalid_grant" }, 400);
-        if (!(await checkRate(env, `code:${payload.jti}`, { limit: 1, windowMs: AUTH_CODE_TTL_MS, failClosed: true }))) {
+        if (!payload || payload.t !== "code") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (typeof payload.jti !== "string" || payload.jti.length < 8) {
+          logReject("auth_code_missing_jti");
+          return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        }
+        if (payload.cid !== form.get("client_id")) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (payload.ru !== form.get("redirect_uri")) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        const codeVerifier = String(form.get("code_verifier") || "");
+        if (!codeVerifier) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        const digest = b64url(await crypto.subtle.digest("SHA-256", enc.encode(codeVerifier)));
+        if (!timingSafeEqualStr(digest, payload.cc)) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (!(await checkRate(env, `code:${payload.jti}`, { limit: 1, windowMs: AUTH_CODE_TTL_MS + 60_000, failClosed: true }))) {
           logReject("auth_code_replayed");
-          return json({ error: "invalid_grant" }, 400);
+          return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
         }
         const now = Date.now();
         const ttlSecs = accessTokenTtlSecs(env);
         const absExp = now + maxRefreshAgeMs(env);
-        return json({
-          access_token: await signToken(secret, { t: "at", v: tokVer, cid: payload.cid, exp: now + ttlSecs * 1000 }),
-          token_type: "Bearer",
-          expires_in: ttlSecs,
-          refresh_token: await signToken(secret, {
-            t: "rt",
-            v: tokVer,
-            cid: payload.cid,
-            exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
-            abs_exp: absExp,
-          }),
-          scope: "mcp",
-        });
+        return json(
+          {
+            access_token: await signToken(secret, { t: "at", v: tokVer, cid: payload.cid, exp: now + ttlSecs * 1000 }),
+            token_type: "Bearer",
+            expires_in: ttlSecs,
+            refresh_token: await signToken(secret, {
+              t: "rt",
+              v: tokVer,
+              cid: payload.cid,
+              exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
+              abs_exp: absExp,
+            }),
+            scope: "mcp",
+          },
+          200,
+          TOKEN_NO_STORE_HEADERS,
+        );
       }
       if (grant === "refresh_token") {
         const payload = await verifyToken(secret, form.get("refresh_token"), tokVer);
@@ -669,19 +761,23 @@ export default {
           logReject("refresh_abs_exp_exceeded");
           return json({ error: "invalid_grant" }, 400);
         }
-        return json({
-          access_token: await signToken(secret, { t: "at", v: tokVer, cid: payload.cid, exp: now + ttlSecs * 1000 }),
-          token_type: "Bearer",
-          expires_in: ttlSecs,
-          refresh_token: await signToken(secret, {
-            t: "rt",
-            v: tokVer,
-            cid: payload.cid,
-            exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
-            abs_exp: absExp,
-          }),
-          scope: "mcp",
-        });
+        return json(
+          {
+            access_token: await signToken(secret, { t: "at", v: tokVer, cid: payload.cid, exp: now + ttlSecs * 1000 }),
+            token_type: "Bearer",
+            expires_in: ttlSecs,
+            refresh_token: await signToken(secret, {
+              t: "rt",
+              v: tokVer,
+              cid: payload.cid,
+              exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
+              abs_exp: absExp,
+            }),
+            scope: "mcp",
+          },
+          200,
+          TOKEN_NO_STORE_HEADERS,
+        );
       }
       if (grant === "client_credentials") {
         if (!(await checkRate(env, `m2m:${ip}`, { limit: M2M_RATE_LIMIT, windowMs: M2M_RATE_WINDOW_MS, failClosed: true }))) {
@@ -702,12 +798,16 @@ export default {
         }
         const now = Date.now();
         const ttlSecs = m2mAccessTokenTtlSecs(env);
-        return json({
-          access_token: await signToken(secret, { t: "at", v: tokVer, cid: verified.sub, m2m: true, exp: now + ttlSecs * 1000 }),
-          token_type: "Bearer",
-          expires_in: ttlSecs,
-          scope: "mcp",
-        });
+        return json(
+          {
+            access_token: await signToken(secret, { t: "at", v: tokVer, cid: verified.sub, m2m: true, exp: now + ttlSecs * 1000 }),
+            token_type: "Bearer",
+            expires_in: ttlSecs,
+            scope: "mcp",
+          },
+          200,
+          TOKEN_NO_STORE_HEADERS,
+        );
       }
       return json({ error: "unsupported_grant_type" }, 400);
     }
@@ -725,13 +825,20 @@ export default {
         });
       }
 
-      const allow = new Set(JSON.parse(env.ALLOWED_TOOLS || "[]"));
+      const allow = parseAllowedTools(env);
+      const upstreamHeaders = parseUpstreamHeaders(env);
+      if (!upstreamHeaders) {
+        return json(
+          { jsonrpc: "2.0", id: null, error: { code: -32603, message: "gateway misconfigured" } },
+          500,
+        );
+      }
       const headers = new Headers();
       for (const h of ["content-type", "accept", "mcp-session-id", "mcp-protocol-version"]) {
         const v = request.headers.get(h);
         if (v) headers.set(h, v);
       }
-      for (const [k, v] of Object.entries(JSON.parse(env.UPSTREAM_HEADERS || "{}"))) headers.set(k, v);
+      for (const [k, v] of Object.entries(upstreamHeaders)) headers.set(k, String(v));
 
       const init = { method: request.method, headers };
       if (!["GET", "HEAD"].includes(request.method)) {
@@ -755,6 +862,7 @@ export default {
       try {
         upstream = await fetchUpstreamWithRetry(upstreamTargetUrl(env, url.search), init, {
           idempotent,
+          timeoutMs: upstreamTimeoutMsForBody(init.body),
           fetcher: upstreamFetcher(env),
         });
       } catch {
@@ -777,13 +885,13 @@ export default {
       if (!env.CLI_TOKEN && !hasM2m) return new Response("not found", { status: 404 });
       const auth = request.headers.get("Authorization") || "";
       const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-      const staticOk = Boolean(env.CLI_TOKEN && (await timingSafeEqualStr(token, env.CLI_TOKEN)));
+      const staticOk = Boolean(env.CLI_TOKEN && timingSafeEqualStr(token, env.CLI_TOKEN));
       const oauthPayload = !staticOk && token ? await verifyToken(env.TOKEN_SECRET, token, tokVer) : null;
       const oauthOk = Boolean(oauthPayload && oauthPayload.t === "at" && oauthPayload.m2m === true);
       if (!staticOk && !oauthOk) {
         return json({ error: "unauthorized" }, 401);
       }
-      const allow = new Set(JSON.parse(env.ALLOWED_TOOLS || "[]"));
+      const allow = parseAllowedTools(env);
 
       if (url.pathname === "/cli/tools" && request.method === "GET") {
         const { parsed } = await callUpstreamMcpRpc(env, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });

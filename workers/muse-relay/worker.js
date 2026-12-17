@@ -7,43 +7,29 @@ const RATE_LIMIT = 60; // requests
 const RATE_WINDOW_MS = 10000; // per 10s per IP
 
 const encoder = new TextEncoder();
+const UPSTREAM_TIMEOUT_MS = 25000;
 
-async function safeEqual(a, b) {
-  const [da, db] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(String(a || ""))),
-    crypto.subtle.digest("SHA-256", encoder.encode(String(b || ""))),
-  ]);
-  if (typeof crypto.subtle.timingSafeEqual === "function") {
-    return crypto.subtle.timingSafeEqual(da, db);
-  }
-  const left = new Uint8Array(da);
-  const right = new Uint8Array(db);
-  let diff = 0;
-  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
-  return diff === 0;
-}
-
-function isSafeApiPath(rawPathname) {
-  if (!rawPathname.startsWith("/api/")) return false;
-  // Reject encoded slashes, backslashes, encoded dots, or control chars before upstream decoding.
-  if (/%2f|%5c|%2e|\\/i.test(rawPathname) || /[\x00-\x1f\x7f]/.test(rawPathname)) {
-    return false;
-  }
+function isSafeApiPath(pathname) {
+  if (!pathname.startsWith("/api/")) return false;
+  // Reject encoded slashes, backslashes, or dot-segments that could escape /api/ upstream.
+  if (/%2e|%2f|%5c|\\/i.test(pathname)) return false;
   let decoded;
   try {
-    decoded = decodeURIComponent(rawPathname);
+    decoded = decodeURIComponent(pathname);
   } catch {
     return false;
   }
-  if (!decoded.startsWith("/api/") || decoded.includes("\\") || /[\x00-\x1f\x7f]/.test(decoded)) {
-    return false;
-  }
+  if (!decoded.startsWith("/api/") || decoded.includes("\\")) return false;
   const segments = decoded.split("/");
-  if (segments.some((seg) => seg === "." || seg === "..")) {
-    return false;
-  }
-  const resolved = new URL(rawPathname, TARGET);
-  return resolved.origin === TARGET && resolved.pathname.startsWith("/api/");
+  return !segments.some((seg) => seg === "." || seg === "..");
+}
+
+async function safeEqual(a, b) {
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  return crypto.subtle.timingSafeEqual(da, db);
 }
 
 // 固定ウィンドウのカウンタ。IP ごとに 1 インスタンス。
@@ -82,11 +68,8 @@ async function checkRate(env, ip) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith("/api/")) {
-      return new Response("not found", { status: 404 });
-    }
     if (!isSafeApiPath(url.pathname)) {
-      return new Response("bad request", { status: 400 });
+      return new Response("not found", { status: 404 });
     }
 
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -103,13 +86,17 @@ export default {
       return new Response("unauthorized", { status: 401 });
     }
 
-    const readOnly = env.ALLOW_WRITE !== "true";
+    const readOnly = env.ALLOW_WRITE === "false";
     const method = request.method;
     const allowed = readOnly
       ? ["GET", "HEAD"]
       : ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
     if (!allowed.includes(method)) {
       return new Response("method not allowed", { status: 405 });
+    }
+
+    if (!env.ACCESS_CLIENT_ID || !env.ACCESS_CLIENT_SECRET || !env.HA_TOKEN) {
+      return new Response("upstream not configured", { status: 500 });
     }
 
     const headers = new Headers();
@@ -121,12 +108,17 @@ export default {
     headers.set("CF-Access-Client-Secret", env.ACCESS_CLIENT_SECRET);
     headers.set("Authorization", `Bearer ${env.HA_TOKEN}`);
 
-    const init = { method, headers, redirect: "manual" };
+    const init = { method, headers, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) };
     if (!["GET", "HEAD"].includes(method)) {
       init.body = await request.arrayBuffer();
     }
 
-    const res = await fetch(TARGET + url.pathname + url.search, init);
+    let res;
+    try {
+      res = await fetch(TARGET + url.pathname + url.search, init);
+    } catch {
+      return new Response("bad gateway", { status: 502 });
+    }
     const out = new Headers(res.headers);
     out.delete("set-cookie");
     out.delete("cf-access-jwt-assertion");

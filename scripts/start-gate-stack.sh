@@ -48,7 +48,7 @@ retry_up -p dsh-passkey-login \
 	--project-directory "$root/login-entry" \
 	-f "$root/login-entry/compose.login.yaml"
 
-# 3. 認証ゲート（oauth2-proxy 2台 + 内部Caddy）
+# 3. 認証ゲート（oauth2-proxy 3台 + 内部Caddy）
 retry_up -p dsh-passkey-trial \
 	--project-directory "$root/trial" \
 	-f "$root/trial/compose.trial.yaml" \

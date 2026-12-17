@@ -203,8 +203,8 @@ fn prepare(root: &Path) -> Result<Vec<String>, String> {
     let mut plans: Vec<(PathBuf, String)> = Vec::new();
     let mut messages: Vec<String> = Vec::new();
     for (directory, name, field) in [
-        ("register", "pocket-id.env", "ENCRYPTION_KEY"),
-        ("trial/oauth2-proxy", "oauth2-proxy.env", "OAUTH2_PROXY_COOKIE_SECRET"),
+        ("pocket-id", "pocket-id.env", "ENCRYPTION_KEY"),
+        ("oauth2-proxy", "oauth2-proxy.env", "OAUTH2_PROXY_COOKIE_SECRET"),
     ] {
         let parent = root.join(directory);
         check_directory(&parent)?;

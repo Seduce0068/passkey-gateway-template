@@ -20,11 +20,11 @@ class CredentialTests(unittest.TestCase):
         self.temp_parent = self.base / ".tmp"
         self.temp_parent.mkdir(mode=0o700, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="test-env-", dir=self.temp_parent))
-        for folder, filename in (("register", "pocket-id.env.example"), ("trial/oauth2-proxy", "oauth2-proxy.env.example")):
-            (self.root / folder).mkdir(mode=0o700, parents=True)
+        for folder, filename in (("pocket-id", "pocket-id.env.example"), ("oauth2-proxy", "oauth2-proxy.env.example")):
+            (self.root / folder).mkdir(mode=0o700)
             shutil.copyfile(self.base / folder / filename, self.root / folder / filename)
-        self.pocket = self.root / "register/pocket-id.env"
-        self.proxy = self.root / "trial/oauth2-proxy/oauth2-proxy.env"
+        self.pocket = self.root / "pocket-id/pocket-id.env"
+        self.proxy = self.root / "oauth2-proxy/oauth2-proxy.env"
 
     def tearDown(self):
         # Only delete this test's verified, uniquely-created directory.
@@ -75,8 +75,8 @@ class CredentialTests(unittest.TestCase):
     def test_parent_symlink_is_rejected(self):
         outside = self.root / "outside"
         outside.mkdir()
-        shutil.rmtree(self.root / "register")
-        (self.root / "register").symlink_to(outside, target_is_directory=True)
+        shutil.rmtree(self.root / "pocket-id")
+        (self.root / "pocket-id").symlink_to(outside, target_is_directory=True)
         with self.assertRaises(UnsafeState):
             prepare(self.root)
         self.assertEqual(list(outside.iterdir()), [])

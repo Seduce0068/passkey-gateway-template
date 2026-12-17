@@ -3,11 +3,12 @@
 // These tests mock Cloudflare Workers globals and never contact external services.
 
 import { webcrypto } from "node:crypto";
-if (!globalThis.crypto) globalThis.crypto = webcrypto;
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import worker from "./worker.js";
+globalThis.crypto ??= webcrypto;
+
+import worker, { MemoryStore } from "./worker.js";
 
 const originalResponse = globalThis.Response;
 const originalHeaders = globalThis.Headers;
@@ -91,28 +92,60 @@ test("memory-mcp accepts valid Bearer token", async () => {
   assert.equal(res.status, 200);
 });
 
-test("memory-mcp returns JSON-RPC parse error on malformed JSON", async () => {
-  const req = {
-    ...request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+
+test("memory-mcp returns 400 JSON-RPC parse error on invalid JSON and invalid request on empty batch", async () => {
+  const badJsonReq = {
+    url: "https://example.test/mcp",
+    method: "POST",
+    headers: { get: (name) => (String(name).toLowerCase() === "authorization" ? "Bearer valid-token" : null) },
     json: async () => {
-      throw new SyntaxError("Unexpected end of JSON input");
+      throw new SyntaxError("Unexpected token");
     },
+    arrayBuffer: async () => new ArrayBuffer(0),
   };
-  const res = await worker.fetch(req, env);
-  assert.equal(res.status, 400);
-  const body = await res.json();
-  assert.equal(body.error.code, -32700);
+  const badJsonRes = await worker.fetch(badJsonReq, env);
+  assert.equal(badJsonRes.status, 400);
+  const badJsonBody = await badJsonRes.json();
+  assert.equal(badJsonBody.error?.code, -32700);
+
+  const emptyBatchReq = {
+    url: "https://example.test/mcp",
+    method: "POST",
+    headers: { get: (name) => (String(name).toLowerCase() === "authorization" ? "Bearer valid-token" : null) },
+    json: async () => [],
+    arrayBuffer: async () => new ArrayBuffer(0),
+  };
+  const emptyBatchRes = await worker.fetch(emptyBatchReq, env);
+  assert.equal(emptyBatchRes.status, 400);
+  const emptyBatchBody = await emptyBatchRes.json();
+  assert.equal(emptyBatchBody.error?.code, -32600);
 });
 
-test("memory-mcp returns invalid request error for non-object JSON-RPC message", async () => {
-  const req = {
-    ...request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
-    json: async () => null,
-  };
-  const res = await worker.fetch(req, env);
-  assert.equal(res.status, 200);
-  const body = await res.json();
-  assert.equal(body.error.code, -32600);
+test("MemoryStore skips storage.put on read-only ops and persists on write ops", async () => {
+  let putCalls = 0;
+  let stored = { entities: [], relations: [] };
+  const store = new MemoryStore({
+    storage: {
+      get: async () => stored,
+      put: async (_key, value) => {
+        putCalls += 1;
+        stored = value;
+      },
+    },
+  });
+
+  const readRes = await store.fetch({ json: async () => ({ op: "read_graph", args: {} }) });
+  assert.equal(readRes.status, 200);
+  assert.equal(putCalls, 0);
+
+  const writeRes = await store.fetch({
+    json: async () => ({
+      op: "create_entities",
+      args: { entities: [{ name: "n1", entityType: "note", observations: ["hi"] }] },
+    }),
+  });
+  assert.equal(writeRes.status, 200);
+  assert.equal(putCalls, 1);
 });
 
 test.after(() => {
