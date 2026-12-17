@@ -14,7 +14,8 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 ## 使い方
 
 1. 秘密情報は `scripts/gen-staging-env.sh` で生成します（プレースホルダ検証つき。生成済みの鍵・DB はリセットしません）。
-   手動でコピーする場合は各 `*.env.example` の `REPLACE_` プレースホルダが残らないことを確認してください。
+   - **staging 用（`staging_env.py`）**: `pocket-id/pocket-id.env` と `oauth2-proxy/oauth2-proxy.env` に生成されます。
+   - **trial / register Compose 起動用**: `register/compose.register.yaml` は `register/pocket-id.env`、`trial/compose.trial.yaml` は `trial/oauth2-proxy/oauth2-proxy.env` を参照します。各 `*.env.example` から配置するか、対応パスにコピーして `REPLACE_` プレースホルダが残らないことを確認してください。
 2. `site.env.example` を `site.env` へ複製し、自身のドメイン（`example.invalid` 箇所）を設定します。
    その後 `trial/.env` と `register/.env` へのシンボリックリンクを作成し、
    `PC_BRIDGE_TOKEN_FILE` を含む生成済み秘密ファイルは 0600 で配置してください。
