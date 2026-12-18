@@ -10,7 +10,7 @@ x-restricted: &restricted
   restart: "no"
   pids_limit: 128
   mem_limit: 256m
-  tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
   networks: [isolated]
 
 services:
