@@ -81,7 +81,7 @@
 		-Via
 	}
 
-	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} search.example.invalid
+	@wrong_host_agent not host {$PUBLIC_HOST:invalid.invalid} search.example.invalid term.example.invalid
 	handle @wrong_host_agent {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$PUBLIC_HOST:invalid.invalid}/>https://{$PUBLIC_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$PUBLIC_HOST:invalid.invalid}/</p></body></html>" 400
@@ -94,7 +94,7 @@
 	# 公開/static な資産だけは例外にする（API・会話データは通さない）。
 	@cross_logout {
 		expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
-		not path /favicon.ico /favicon.svg /sw.js /manifest.webmanifest /dsh-mobile-maxxing.webmanifest /icon-192.png /icon-512.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-192.png /pwa/icon-512.png /pwa/apple-touch-icon.png /jobs /jobs/ /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
+		not path /favicon.ico /favicon.svg /sw.js /manifest.webmanifest /dsh-mobile-maxxing.webmanifest /icon-192.png /icon-512.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-192.png /pwa/icon-512.png /pwa/apple-touch-icon.png /jobs /jobs/ /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png /icon.svg
 	}
 	handle @cross_logout {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
@@ -132,6 +132,21 @@
 	@search_host host search.example.invalid
 	handle @search_host {
 		reverse_proxy 127.0.0.1:18891 {
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 30s
+				}
+			lb_try_duration 15s
+			lb_try_interval 250ms
+			header_up Host {hostport}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	# term.example.invalid（独立 PWA ターミナル）は専用ゲートへ。認証は 18892 側で行う。
+	@term_host host term.example.invalid
+	handle @term_host {
+		reverse_proxy 127.0.0.1:18892 {
 				transport http {
 					dial_timeout 5s
 					response_header_timeout 30s
