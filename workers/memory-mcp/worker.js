@@ -7,19 +7,21 @@ const encoder = new TextEncoder();
 async function timingSafeEqualStr(a, b) {
   const sa = String(a || "");
   const sb = String(b || "");
-  if (!sa || !sb) return false;
   const [da, db] = await Promise.all([
     crypto.subtle.digest("SHA-256", encoder.encode(sa)),
     crypto.subtle.digest("SHA-256", encoder.encode(sb)),
   ]);
+  let eq;
   if (typeof crypto.subtle.timingSafeEqual === "function") {
-    return crypto.subtle.timingSafeEqual(da, db);
+    eq = crypto.subtle.timingSafeEqual(da, db);
+  } else {
+    const la = new Uint8Array(da);
+    const lb = new Uint8Array(db);
+    let diff = la.length ^ lb.length;
+    for (let i = 0; i < la.length; i++) diff |= la[i] ^ lb[i];
+    eq = diff === 0;
   }
-  const left = new Uint8Array(da);
-  const right = new Uint8Array(db);
-  let diff = 0;
-  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
-  return diff === 0;
+  return Boolean(sa && sb) && eq;
 }
 
 const TOOLS = [
@@ -275,6 +277,8 @@ function applyOp(graph, op, args) {
   }
 }
 
+const READ_ONLY_OPS = new Set(["read_graph", "search_nodes", "open_nodes"]);
+
 export class MemoryStore {
   constructor(state) {
     this.state = state;
@@ -283,7 +287,9 @@ export class MemoryStore {
     const body = await request.json();
     let graph = (await this.state.storage.get("graph")) || emptyGraph();
     const result = applyOp(graph, body.op, body.args || {});
-    await this.state.storage.put("graph", graph);
+    if (!READ_ONLY_OPS.has(body.op)) {
+      await this.state.storage.put("graph", graph);
+    }
     return Response.json({ ok: true, result });
   }
 }
@@ -311,7 +317,7 @@ async function checkRate(env, ip) {
     const res = await stub.fetch("https://rate/check?limit=120&window=10000");
     return (await res.json()).allowed;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -328,6 +334,9 @@ function textResult(payload, isError = false) {
 }
 
 async function handle(message, env) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    return jsonRpcError(null, -32600, "invalid request");
+  }
   const { id, method, params } = message;
   if (method === "initialize") {
     return jsonRpc(id, {
@@ -392,13 +401,15 @@ export default {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (Array.isArray(body) && body.length === 0) {
+      return new Response(JSON.stringify(jsonRpcError(null, -32600, "empty batch")), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     const messages = Array.isArray(body) ? body : [body];
     const out = [];
     for (const m of messages) {
-      if (!m || typeof m !== "object" || Array.isArray(m)) {
-        out.push(jsonRpcError(null, -32600, "invalid request"));
-        continue;
-      }
       const res = await handle(m, env);
       if (res) out.push(res);
     }

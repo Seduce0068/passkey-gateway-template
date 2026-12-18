@@ -39,6 +39,17 @@ services:
       LOG_QUERY_ARGS: "false"
       # 監査ログは 1 年保持（単一ユーザー・低頻度のため容量影響は軽微）
       AUDIT_LOG_RETENTION_DAYS: "365"
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck", "--endpoint", "http://127.0.0.1:14111"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - type: bind
         source: ./data
