@@ -56,7 +56,7 @@ jobs:
           node-version: "22"
 
       - name: Worker auth regression tests
-        run: node --test workers/memory-mcp/worker.auth.test.js workers/muse-relay/worker.auth.test.js workers/mcp-gateway/worker.auth.test.js
+        run: node --test workers/memory-mcp/worker.auth.test.js workers/muse-relay/worker.auth.test.js workers/mcp-gateway/worker.auth.test.js workers/mcp-gateway/worker.env-parse.test.js
 
   docs:
     runs-on: ubuntu-latest

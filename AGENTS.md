@@ -34,7 +34,8 @@ python3 scripts/test_staging_env.py
 node --test \
   workers/memory-mcp/worker.auth.test.js \
   workers/muse-relay/worker.auth.test.js \
-  workers/mcp-gateway/worker.auth.test.js
+  workers/mcp-gateway/worker.auth.test.js \
+  workers/mcp-gateway/worker.env-parse.test.js
 
 # Markdown lint (.markdownlint.jsonc, max 120 chars for prose)
 npx --yes markdownlint-cli@0.49.1 -c .markdownlint.jsonc --dot README.md AGENTS.md docs/
