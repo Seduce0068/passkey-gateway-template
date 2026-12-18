@@ -90,7 +90,7 @@ export default {
 
     const auth = request.headers.get("Authorization") || "";
     if (!env.RELAY_TOKEN || !(await safeEqual(auth, `Bearer ${env.RELAY_TOKEN}`))) {
-      return new Response("unauthorized", { status: 401 });
+      return new Response("unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
     }
 
     const readOnly = env.ALLOW_WRITE === "false";
@@ -129,6 +129,7 @@ export default {
     const out = new Headers(res.headers);
     out.delete("set-cookie");
     out.delete("cf-access-jwt-assertion");
+    out.set("Cache-Control", "no-store");
     return new Response(res.body, { status: res.status, headers: out });
   },
 };

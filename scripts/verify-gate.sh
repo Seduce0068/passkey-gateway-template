@@ -53,8 +53,8 @@ case "$l" in *"rd=https://$C/auth/connect/dummy"*) ok "code ペアリングパ�
 
 echo "== セキュリティヘッダ"
 h=$(curl -q --noproxy '*' -s -D- -o /dev/null --max-time 4 -H "Host: $P" -H 'Host: attacker.invalid' http://127.0.0.1:14445/ 2>/dev/null)
-echo "$h" | grep -qi 'x-content-type-options: nosniff' && ok "400 に nosniff" || ng "400 に nosniff なし"
-echo "$h" | grep -qi 'strict-transport-security' && ok "400 に HSTS" || ng "400 に HSTS なし"
+grep -qi 'x-content-type-options: nosniff' <<<"$h" && ok "400 に nosniff" || ng "400 に nosniff なし"
+grep -qi 'strict-transport-security' <<<"$h" && ok "400 に HSTS" || ng "400 に HSTS なし"
 
 echo "== 公開エンドポイント"
 for hp in "$P 302" "$I 200" "$C 302"; do

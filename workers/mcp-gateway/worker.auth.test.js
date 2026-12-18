@@ -932,3 +932,129 @@ test("M2M client_credentials rejects whitespace-only jti with Cache-Control: no-
   assert.equal(res.headers.get("cache-control"), "no-store");
   assert.equal(res.headers.get("pragma"), "no-cache");
 });
+
+test("POST /authorize redirect sets Cache-Control: no-store and Referrer-Policy: no-referrer", async () => {
+  const env = makeEnv();
+  const verifier = "test-pkce-verifier-headers-0123456789";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+
+  const authForm = new FormData();
+  authForm.set("approval", env.APPROVAL_CODE);
+  authForm.set("response_type", "code");
+  authForm.set("client_id", "mcp-client-1");
+  authForm.set("redirect_uri", "https://client.example/cb");
+  authForm.set("code_challenge", challenge);
+
+  const authRes = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: authForm }),
+    env,
+  );
+  assert.equal(authRes.status, 302);
+  assert.equal(authRes.headers.get("cache-control"), "no-store");
+  assert.equal(authRes.headers.get("pragma"), "no-cache");
+  assert.equal(authRes.headers.get("referrer-policy"), "no-referrer");
+  assert.ok(new URL(authRes.headers.get("location")).searchParams.get("code"));
+});
+
+test("M2M private_key_jwt enforces nbf claim and rejects non-object payload", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-nbf", "gemini-task-vm");
+  const env = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }) });
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Future nbf beyond 30s skew must be rejected
+  const futureNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: nowSec + 60, exp: nowSec + 90, jti: "jti-nbf-future1" },
+  );
+  const f1 = new FormData();
+  f1.set("grant_type", "client_credentials");
+  f1.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f1.set("client_assertion", futureNbfJwt);
+  const r1 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f1 }), env);
+  assert.equal(r1.status, 401);
+
+  // Non-numeric nbf must be rejected
+  const badNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: "soon", exp: nowSec + 60, jti: "jti-nbf-badtype" },
+  );
+  const f2 = new FormData();
+  f2.set("grant_type", "client_credentials");
+  f2.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f2.set("client_assertion", badNbfJwt);
+  const r2 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f2 }), env);
+  assert.equal(r2.status, 401);
+
+  // Null JSON payload must return 401 cleanly (not throw 500)
+  const nullPayJwt = await signEs256Jwt(privateKey, { alg: "ES256", typ: "JWT", kid: "vm-nbf" }, null);
+  const f3 = new FormData();
+  f3.set("grant_type", "client_credentials");
+  f3.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f3.set("client_assertion", nullPayJwt);
+  const r3 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f3 }), env);
+  assert.equal(r3.status, 401);
+
+  // Valid nbf <= now + 30 must succeed
+  const okNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: nowSec, exp: nowSec + 60, jti: "jti-nbf-valid01" },
+  );
+  const f4 = new FormData();
+  f4.set("grant_type", "client_credentials");
+  f4.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f4.set("client_assertion", okNbfJwt);
+  const r4 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f4 }), env);
+  assert.equal(r4.status, 200);
+});
+
+test("/mcp and /cli/tools responses include Cache-Control: no-store", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-cc", "gemini-task-vm");
+  const env = makeEnv({
+    CLI_TOKEN: undefined,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+    UPSTREAM_SERVICE: {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-cc" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-cc-12345678" },
+  );
+  const form = new FormData();
+  form.set("grant_type", "client_credentials");
+  form.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  form.set("client_assertion", jwt);
+  const tokRes = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: form }), env);
+  const { access_token } = await tokRes.json();
+
+  const mcpRes = await worker.fetch(
+    new Request("https://gw.example/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }),
+    env,
+  );
+  assert.equal(mcpRes.status, 200);
+  assert.equal(mcpRes.headers.get("cache-control"), "no-store");
+
+  const cliRes = await worker.fetch(
+    new Request("https://gw.example/cli/tools", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${access_token}` },
+    }),
+    env,
+  );
+  assert.equal(cliRes.status, 200);
+  assert.equal(cliRes.headers.get("cache-control"), "no-store");
+});

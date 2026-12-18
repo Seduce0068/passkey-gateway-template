@@ -194,7 +194,11 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
     logReject("m2m_jwt_decode_error");
     return null;
   }
-  if (header?.alg !== "ES256") {
+  if (!header || typeof header !== "object" || Array.isArray(header) || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    logReject("m2m_jwt_malformed");
+    return null;
+  }
+  if (header.alg !== "ES256") {
     logReject("m2m_jwt_bad_alg");
     return null;
   }
@@ -255,6 +259,12 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
   if (nowSec > payload.exp || payload.exp <= payload.iat || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
     logReject("m2m_jwt_lifetime_invalid");
     return null;
+  }
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || nowSec + 30 < payload.nbf) {
+      logReject("m2m_jwt_not_yet_valid");
+      return null;
+    }
   }
   if (typeof payload.jti !== "string" || payload.jti.trim().length < 8) {
     logReject("m2m_jwt_missing_jti");
@@ -691,6 +701,10 @@ export default {
         logReject("invalid_authorize_request");
         return new Response("invalid request", { status: 400 });
       }
+      if (!env.TOKEN_SECRET || typeof env.TOKEN_SECRET !== "string") {
+        logReject("missing_token_secret");
+        return new Response("gateway misconfigured", { status: 500, headers: TOKEN_NO_STORE_HEADERS });
+      }
       const code = await signToken(env.TOKEN_SECRET, {
         t: "code",
         v: tokVer,
@@ -704,7 +718,14 @@ export default {
       to.searchParams.set("code", code);
       if (params.state) to.searchParams.set("state", params.state);
       to.searchParams.set("iss", origin);
-      return Response.redirect(to.toString(), 302);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: to.toString(),
+          ...TOKEN_NO_STORE_HEADERS,
+          "Referrer-Policy": "no-referrer",
+        },
+      });
     }
 
     if (url.pathname === "/token" && request.method === "POST") {
@@ -802,6 +823,10 @@ export default {
           logReject("m2m_jwt_replayed", { sub: verified.sub });
           return json({ error: "invalid_client" }, 401, TOKEN_NO_STORE_HEADERS);
         }
+        if (!secret || typeof secret !== "string") {
+          logReject("missing_token_secret");
+          return json({ error: "server_error" }, 500, TOKEN_NO_STORE_HEADERS);
+        }
         const now = Date.now();
         const ttlSecs = m2mAccessTokenTtlSecs(env);
         return json(
@@ -881,6 +906,7 @@ export default {
       const text = await upstream.text();
       const out = new Headers();
       out.set("Content-Type", ctype || "application/json");
+      out.set("Cache-Control", "no-store");
       const sid = upstream.headers.get("Mcp-Session-Id");
       if (sid) out.set("Mcp-Session-Id", sid);
       return new Response(filterBody(text, ctype, allow), { status: upstream.status, headers: out });
@@ -904,7 +930,7 @@ export default {
         if (!parsed || parsed.error || !Array.isArray(parsed.result?.tools)) {
           return json({ error: "upstream_error", detail: parsed?.error || null }, 502);
         }
-        return json({ tools: parsed.result.tools.filter((t) => allow.has(t.name)) });
+        return json({ tools: parsed.result.tools.filter((t) => allow.has(t.name)) }, 200, TOKEN_NO_STORE_HEADERS);
       }
 
       if (request.method === "POST") {
@@ -958,7 +984,7 @@ export default {
           .filter((c) => c && c.type === "text" && typeof c.text === "string")
           .map((c) => c.text)
           .join("\n");
-        return json({ ok: !result.isError, tool: toolName, text, result });
+        return json({ ok: !result.isError, tool: toolName, text, result }, 200, TOKEN_NO_STORE_HEADERS);
       }
       return json({ error: "method_not_allowed" }, 405);
     }
