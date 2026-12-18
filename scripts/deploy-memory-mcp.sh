@@ -11,6 +11,8 @@ zone="example.invalid"
 src="$(cd "$(dirname "$0")/.." && pwd)/workers/memory-mcp/worker.js"
 env_file="$HOME/.config/cloudflare/memory-mcp.env"
 
+(umask 077 && touch "$env_file")
+chmod 600 "$env_file"
 if [ -r "$env_file" ]; then set -a; . "$env_file"; set +a; fi
 if [ -z "${MEMORY_TOKEN:-}" ]; then
 	MEMORY_TOKEN=$(openssl rand -hex 32)
@@ -21,7 +23,7 @@ chmod 600 "$env_file"
 zid=$(curl -sS -H "Authorization: Bearer $key" "https://api.cloudflare.com/client/v4/zones?name=${zone}" | jq -r '.result[0].id // empty')
 [ -n "$zid" ] || { echo "zone id unavailable" >&2; exit 1; }
 
-meta=$(mktemp)
+meta=$(umask 077 && mktemp)
 trap 'rm -f "$meta"' EXIT
 jq -n --arg t "$MEMORY_TOKEN" \
 	'{main_module:"worker.js", compatibility_date:"2026-11-01",

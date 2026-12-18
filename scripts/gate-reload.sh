@@ -25,8 +25,12 @@ say() { printf '%-12s %s\n' "$1" "$2"; }
 compose_login=(docker compose -p dsh-passkey-login --project-directory "$root/login-entry" -f "$root/login-entry/compose.login.yaml")
 compose_gate=(docker compose -p dsh-passkey-trial --project-directory "$root/trial" -f "$root/trial/compose.trial.yaml" -f "$root/trial/compose.trial.override.yaml")
 
-# 稼働中のコンテナ ID を compose から引く（停止中なら空）
-container_id() { "${@}" ps -q --status running 2>/dev/null | head -n1; }
+# 稼働中のコンテナ ID を compose + サービス名から引く（停止中なら空）
+container_id() {
+	local svc="$1"
+	shift
+	"${@}" ps -q --status running "$svc" 2>/dev/null | head -n1
+}
 
 validate() { docker exec "$1" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; }
 
@@ -69,11 +73,11 @@ reload_one() {
 	return 1
 }
 
-login_id=$(container_id "${compose_login[@]}")
+login_id=$(container_id caddy-login "${compose_login[@]}")
 reload_one "entry caddy" "$login_id" "http://127.0.0.1:14490/__health" || fail=$?
 
-if [ "$mode" = all ]; then
-	gate_id=$(container_id "${compose_gate[@]}")
+if [ "$mode" = all ] || [ "$mode" = check ]; then
+	gate_id=$(container_id caddy "${compose_gate[@]}")
 	reload_one "gate caddy" "$gate_id" "http://127.0.0.1:14491/__health" || fail=$?
 fi
 

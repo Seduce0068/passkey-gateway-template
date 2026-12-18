@@ -93,8 +93,8 @@
 	# ただし PWA のコールド起動はシェル資産を cross-site で取りに来るため、
 	# 公開/static な資産だけは例外にする（API・会話データは通さない）。
 	@cross_logout {
-		expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document"
-		not path /favicon.ico /favicon.svg /sw.js /manifest.webmanifest /dsh-mobile-maxxing.webmanifest /icon-192.png /icon-512.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-192.png /pwa/icon-512.png /pwa/apple-touch-icon.png
+		expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
+		not path /favicon.ico /favicon.svg /sw.js /manifest.webmanifest /dsh-mobile-maxxing.webmanifest /icon-192.png /icon-512.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-192.png /pwa/icon-512.png /pwa/apple-touch-icon.png /jobs /jobs/ /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
 	}
 	handle @cross_logout {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
@@ -157,6 +157,13 @@
 		}
 	}
 	}
+	handle_errors {
+		@unavail expression {http.error.status_code} >= 502
+		handle @unavail {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<html lang=ja><head><meta charset=utf-8><title>一時的な障害</title></head><body><h1>一時的な障害が発生しています</h1><p>数十秒おいて再読み込みしてください。<br>If this persists, check the gate stack.</p></body></html>" 502
+		}
+	}
 }
 
 # :14446 の入口。opencode の Web UI（127.0.0.1:49374）をパスキーゲートの背後に置く。
@@ -211,34 +218,38 @@
 	}
 
 	handle {
-		request_header -X-Auth-Request-User
-		request_header -X-Auth-Request-Email
-		forward_auth 127.0.0.1:14183 {
-			lb_try_duration 15s
-			lb_try_interval 250ms
-			uri /oauth2/auth
-			copy_headers X-Auth-Request-User X-Auth-Request-Email
-			@unauthorized status 401
-			handle_response @unauthorized {
-				@non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
-				handle @non_doc {
-					respond "Authentication required." 401
-				}
-				handle {
-					redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+		route {
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:14183 {
+				lb_try_duration 15s
+				lb_try_interval 250ms
+				uri /oauth2/auth
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-Proto https
+				copy_headers X-Auth-Request-User X-Auth-Request-Email
+				@unauthorized status 401
+				handle_response @unauthorized {
+					@non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+					handle @non_doc {
+						respond "Authentication required." 401
+					}
+					handle {
+						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+					}
 				}
 			}
-		}
-		reverse_proxy 127.0.0.1:49374 {
-				transport http {
-					dial_timeout 5s
-					response_header_timeout 30s
-				}
-			lb_try_duration 15s
-			lb_try_interval 250ms
-			header_up Host {hostport}
-			header_up X-Forwarded-Proto https
-			header_up X-Forwarded-For {client_ip}
+			reverse_proxy 127.0.0.1:49374 {
+					transport http {
+						dial_timeout 5s
+						response_header_timeout 30s
+					}
+				lb_try_duration 15s
+				lb_try_interval 250ms
+				header_up Host {hostport}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-For {client_ip}
+			}
 		}
 	}
 	}
@@ -271,6 +282,10 @@
 
 	handle /oauth2/* {
 		reverse_proxy 127.0.0.1:14184 {
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 30s
+			}
 			lb_try_duration 15s
 			lb_try_interval 250ms
 			header_up X-Real-IP {client_ip}
@@ -281,25 +296,35 @@
 	}
 
 	handle {
-		request_header -X-Auth-Request-User
-		request_header -X-Auth-Request-Email
-		forward_auth 127.0.0.1:14184 {
-			lb_try_duration 15s
-			lb_try_interval 250ms
-			uri /oauth2/auth
-			copy_headers X-Auth-Request-User X-Auth-Request-Email
-			@unauthorized status 401
-			handle_response @unauthorized {
-				redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+		route {
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:14184 {
+				lb_try_duration 15s
+				lb_try_interval 250ms
+				uri /oauth2/auth
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-Proto https
+				copy_headers X-Auth-Request-User X-Auth-Request-Email
+				@unauthorized status 401
+				handle_response @unauthorized {
+					@non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+					handle @non_doc {
+						respond "Authentication required." 401
+					}
+					handle {
+						redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+					}
+				}
 			}
-		}
-		reverse_proxy 127.0.0.1:8123 {
-			lb_try_duration 15s
-			lb_try_interval 250ms
-			header_up Host {host}
-			header_up X-Real-IP {client_ip}
-			header_up X-Forwarded-For {client_ip}
-			header_up X-Forwarded-Proto https
+			reverse_proxy 127.0.0.1:8123 {
+				lb_try_duration 15s
+				lb_try_interval 250ms
+				header_up Host {host}
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-For {client_ip}
+				header_up X-Forwarded-Proto https
+			}
 		}
 	}
 	}

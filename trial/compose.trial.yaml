@@ -21,6 +21,11 @@ x-restricted: &restricted
   pids_limit: 128
   mem_limit: 256m
   tmpfs: ["/tmp:rw,noexec,nosuid,size=32m,mode=1777"]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 
 services:
   oauth2-proxy-agent:
@@ -44,7 +49,9 @@ services:
       - --cookie-csrf-per-request=true
       - --cookie-csrf-per-request-limit=15
       - --insecure-oidc-skip-nonce=false
-      - --cookie-name=dsh-passkey-agent
+      # v2: 古い dsh-passkey-agent Cookie が残ると署名不一致のリダイレクト
+      # ループになるため、名前を変えて旧 Cookie を無視する（2026-12-17）。
+      - --cookie-name=dsh-passkey-agent-v2
       # search.example.invalid（RustXNG）でも同じセッションを使うため、
       # ゾーン全体に Cookie を配る。redirect URL は app のまま（IdP 登録済み）。
       - --cookie-domain=.example.invalid
@@ -154,11 +161,6 @@ services:
     env_file:
       - ./caddy/caddy.env
       - ../site.env
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
     depends_on:
       oauth2-proxy-agent: {condition: service_started}
     environment:

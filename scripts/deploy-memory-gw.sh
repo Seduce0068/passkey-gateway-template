@@ -15,6 +15,8 @@ mem_env="$HOME/.config/cloudflare/memory-mcp.env"
 set -a; . "$mem_env"; set +a
 [ -n "${MEMORY_TOKEN:-}" ] || { echo "MEMORY_TOKEN missing" >&2; exit 1; }
 
+(umask 077 && touch "$gw_env")
+chmod 600 "$gw_env"
 if [ -r "$gw_env" ]; then set -a; . "$gw_env"; set +a; fi
 if [ -z "${APPROVAL_CODE:-}" ]; then
 	APPROVAL_CODE=$(openssl rand -hex 6)
@@ -34,7 +36,7 @@ headers=$(jq -cn --arg t "$MEMORY_TOKEN" '{Authorization:("Bearer "+$t)}')
 zid=$(curl -sS -H "Authorization: Bearer $key" "https://api.cloudflare.com/client/v4/zones?name=${zone}" | jq -r '.result[0].id // empty')
 [ -n "$zid" ] || { echo "zone id unavailable" >&2; exit 1; }
 
-meta=$(mktemp)
+meta=$(umask 077 && mktemp)
 trap 'rm -f "$meta"' EXIT
 jq -n --arg url "https://memory-mcp.example.invalid/mcp" --arg hd "$headers" --arg tl "$tools" \
 	--arg ac "$APPROVAL_CODE" --arg ts "$TOKEN_SECRET" \
