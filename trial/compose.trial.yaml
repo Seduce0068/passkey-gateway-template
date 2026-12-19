@@ -64,6 +64,7 @@ services:
       - --redirect-url=https://${PUBLIC_HOST:?}/oauth2/callback
       - --whitelist-domain=${PUBLIC_HOST:?}
       - --whitelist-domain=search.example.invalid
+      - --whitelist-domain=term.example.invalid
       - --request-logging=false
       - --auth-logging=true
     volumes:
@@ -158,6 +159,7 @@ services:
       - ${PC_BRIDGE_TOKEN_FILE:-${HOME}/.config/cloudflare/pc-bridge-token}:/etc/caddy/pc-bridge-token.txt:ro
       - ${ARCH_TIER0_DIR:-${HOME}/.agents/docs/architecture}:/srv/arch/tier0:ro
       - ${ARCH_TIER1_DIR:-${HOME}/agent-hub/architecture}:/srv/arch/tier1:ro
+      - ./term-pwa:/srv/term-pwa:ro
     env_file:
       - ./caddy/caddy.env
       - ../site.env

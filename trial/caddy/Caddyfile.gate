@@ -271,6 +271,41 @@
 			}
 		}
 
+		# スマホ用ブラウザターミナル（Passkey 認証必須・WebSocket 対応）
+		# 待ち受けは 127.0.0.1:7681（ttyd -i 127.0.0.1 -p 7681 -b /term -W -O ...）前提。
+		@term_ui path /term /term/*
+		handle @term_ui {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						@term_non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+						handle @term_non_doc {
+							respond "Authentication required." 401
+						}
+						handle {
+							redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						}
+					}
+				}
+				@term_bare path /term
+				redir @term_bare /term/ 308
+				reverse_proxy {$TTYD_UPSTREAM:127.0.0.1:7681} {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-For {client_ip}
+				}
+			}
+		}
+
 		handle {
 			route {
 				request_header -X-Auth-Request-User
@@ -396,6 +431,130 @@
 					header_up X-Forwarded-Proto https
 					header_up X-Forwarded-For {client_ip}
 				}
+			}
+		}
+	}
+	handle_errors {
+		@unavail expression {http.error.status_code} >= 502
+		handle @unavail {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<html lang=ja><head><meta charset=utf-8><title>一時的な障害</title></head><body><h1>一時的な障害が発生しています</h1><p>数十秒おいて再読み込みしてください。<br>If this persists, check the gate stack.</p></body></html>" 502
+		}
+	}
+}
+
+# --- 18892: term.example.invalid（独立 PWA ターミナル）ゲート ---
+# 認証は agent と同じ oauth2-proxy（127.0.0.1:14181）を再利用する。
+# Cookie は --cookie-domain=.example.invalid で term にも送られる。
+:18892 {
+	bind 127.0.0.1
+	log {
+		output stdout
+		level WARN
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					delete token
+				}
+			}
+		}
+	}
+	route {
+		header {
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "same-origin"
+			Strict-Transport-Security "max-age=15552000; includeSubDomains"
+			-Via
+		}
+		@wrong_host not host term.example.invalid
+		handle @wrong_host {
+			header Content-Type "text/html; charset=utf-8"
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://term.example.invalid/>https://term.example.invalid/</a> です。</p></body></html>" 400
+		}
+		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("\\")
+		handle @odd_uri {
+			respond "不正なパスです。 / Invalid path." 404
+		}
+		# PWA 静的シェル資産のみ認証バイパス（WebAPK 生成・コールド起動用）
+		@term_pwa_assets path /manifest.webmanifest /sw.js /icon.svg
+		handle @term_pwa_assets {
+			header Cache-Control "no-store"
+			root * /srv/term-pwa
+			file_server
+		}
+		handle /oauth2/* {
+			reverse_proxy 127.0.0.1:14181 {
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 120s
+				}
+				import upstream_retry
+				header_up X-Real-IP {client_ip}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {host}
+				header_up X-Forwarded-Uri {uri}
+			}
+		}
+		@term_backend path /term /term/*
+		handle @term_backend {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-Host {host}
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						@term_non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Dest} != "iframe"
+						handle @term_non_doc {
+							respond "Authentication required." 401
+						}
+						handle {
+							redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						}
+					}
+				}
+				@term_bare path /term
+				redir @term_bare /term/ 308
+				reverse_proxy {$TTYD_UPSTREAM:127.0.0.1:7681} {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-For {client_ip}
+				}
+			}
+		}
+		handle {
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				forward_auth 127.0.0.1:14181 {
+					import upstream_retry
+					uri /oauth2/auth
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-Proto https
+					header_up X-Forwarded-Host {host}
+					copy_headers X-Auth-Request-Email X-Auth-Request-User
+					@unauthorized status 401
+					handle_response @unauthorized {
+						@shell_non_doc expression {http.request.header.Sec-Fetch-Dest} != "" && {http.request.header.Sec-Fetch-Dest} != "document"
+						handle @shell_non_doc {
+							respond "Authentication required." 401
+						}
+						handle {
+							redir * /oauth2/sign_in?rd=https://{hostport}{path} 302
+						}
+					}
+				}
+				header Cache-Control "no-store"
+				rewrite * /index.html
+				root * /srv/term-pwa
+				file_server
 			}
 		}
 	}
