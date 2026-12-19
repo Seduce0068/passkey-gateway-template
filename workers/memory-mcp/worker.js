@@ -379,7 +379,7 @@ export default {
     if (!(await checkRate(env, ip))) {
       return new Response(JSON.stringify({ error: "too many requests" }), {
         status: 429,
-        headers: { "Content-Type": "application/json", "Retry-After": "10" },
+        headers: { "Content-Type": "application/json", "Retry-After": "10", "Cache-Control": "no-store" },
       });
     }
 
@@ -388,7 +388,7 @@ export default {
     if (!env.MEMORY_TOKEN || !(await timingSafeEqualStr(token, env.MEMORY_TOKEN))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
-        headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" },
+        headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
       });
     }
 
@@ -398,13 +398,13 @@ export default {
     } catch {
       return new Response(JSON.stringify(jsonRpcError(null, -32700, "parse error")), {
         status: 400,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
     }
     if (Array.isArray(body) && body.length === 0) {
       return new Response(JSON.stringify(jsonRpcError(null, -32600, "empty batch")), {
         status: 400,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
     }
     const messages = Array.isArray(body) ? body : [body];
@@ -413,9 +413,9 @@ export default {
       const res = await handle(m, env);
       if (res) out.push(res);
     }
-    if (out.length === 0) return new Response(null, { status: 202 });
+    if (out.length === 0) return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });
     return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]), {
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
     });
   },
 };
