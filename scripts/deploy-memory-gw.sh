@@ -1,9 +1,11 @@
 #!/bin/bash
 # memory-gw（Gemini 用 OAuth 中継）をデプロイする。
-set -uo pipefail
+set -euo pipefail
 
-key=$(tr -d '\n' < "$HOME/.config/cloudflare/api-token")
-acct=$(tr -d '\n' < "$HOME/.config/cloudflare/account-id")
+key=$(tr -d '\r\n' < "$HOME/.config/cloudflare/api-token")
+acct=$(tr -d '\r\n' < "$HOME/.config/cloudflare/account-id")
+[ -n "$key" ] || { echo "cloudflare api-token missing" >&2; exit 1; }
+[ -n "$acct" ] || { echo "cloudflare account-id missing" >&2; exit 1; }
 base="https://api.cloudflare.com/client/v4/accounts/${acct}"
 worker="memory-gw"
 domain="memory-gw.example.invalid"
@@ -28,16 +30,26 @@ if [ -z "${TOKEN_SECRET:-}" ]; then
 fi
 chmod 600 "$gw_env"
 
+meta=""
+curl_cfg=""
+cleanup() {
+	rm -f "${meta:-}" "${curl_cfg:-}"
+}
+trap cleanup EXIT
+
+curl_cfg=$(umask 077 && mktemp)
+printf 'header = "Authorization: Bearer %s"\n' "$key" >"$curl_cfg"
+chmod 600 "$curl_cfg"
+
 tools=$(jq -cn '["create_entities","create_relations","add_observations",
   "delete_entities","delete_observations","delete_relations",
   "read_graph","search_nodes","open_nodes"]')
 headers=$(jq -cn --arg t "$MEMORY_TOKEN" '{Authorization:("Bearer "+$t)}')
 
-zid=$(curl -sS -H "Authorization: Bearer $key" "https://api.cloudflare.com/client/v4/zones?name=${zone}" | jq -r '.result[0].id // empty')
+zid=$(curl -fsS -K "$curl_cfg" "https://api.cloudflare.com/client/v4/zones?name=${zone}" | jq -r '.result[0].id // empty')
 [ -n "$zid" ] || { echo "zone id unavailable" >&2; exit 1; }
 
 meta=$(umask 077 && mktemp)
-trap 'rm -f "$meta"' EXIT
 jq -n --arg url "https://memory-mcp.example.invalid/mcp" --arg hd "$headers" --arg tl "$tools" \
 	--arg ac "$APPROVAL_CODE" --arg ts "$TOKEN_SECRET" \
 	'{main_module:"worker.js", compatibility_date:"2026-11-01",
@@ -52,16 +64,18 @@ jq -n --arg url "https://memory-mcp.example.invalid/mcp" --arg hd "$headers" --a
 chmod 600 "$meta"
 
 echo "== deploy $worker"
-curl -sS -X PUT "${base}/workers/scripts/${worker}" \
-	-H "Authorization: Bearer $key" \
+deploy_resp=$(curl -sS -K "$curl_cfg" -X PUT "${base}/workers/scripts/${worker}" \
 	-F "metadata=@${meta};type=application/json" \
-	-F "worker.js=@${src};filename=worker.js;type=application/javascript+module" |
-	jq -c '{success, errors}'
+	-F "worker.js=@${src};filename=worker.js;type=application/javascript+module")
+printf '%s\n' "$deploy_resp" | jq -c '{success, errors}'
+printf '%s\n' "$deploy_resp" | jq -e '.success == true' >/dev/null
 rm -f "$meta"
+meta=""
 
 echo "== custom domain"
-curl -sS -X PUT "${base}/workers/domains" \
-	-H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+domain_resp=$(curl -sS -K "$curl_cfg" -X PUT "${base}/workers/domains" \
+	-H 'Content-Type: application/json' \
 	--data "$(jq -n --arg z "$zid" --arg h "$domain" --arg s "$worker" \
-		'{zone_id:$z, hostname:$h, service:$s, environment:"production"}')" |
-	jq -c '{success, errors, hostname: .result.hostname}'
+		'{zone_id:$z, hostname:$h, service:$s, environment:"production"}')")
+printf '%s\n' "$domain_resp" | jq -c '{success, errors, hostname: .result.hostname}'
+printf '%s\n' "$domain_resp" | jq -e '.success == true' >/dev/null
