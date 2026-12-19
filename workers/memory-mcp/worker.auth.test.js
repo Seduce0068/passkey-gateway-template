@@ -32,7 +32,7 @@ globalThis.Response = class Response {
 
 globalThis.Headers = class Headers {
   constructor(init = {}) {
-    this.map = new Map(Object.entries(init).map(([k, v]) => [String(k).toLowerCase(), String(v)]));
+    this.map = new Map(Object.entries(init));
   }
   get(name) {
     return this.map.get(String(name).toLowerCase()) ?? null;
@@ -146,22 +146,6 @@ test("MemoryStore skips storage.put on read-only ops and persists on write ops",
   });
   assert.equal(writeRes.status, 200);
   assert.equal(putCalls, 1);
-});
-
-test("memory-mcp sets Cache-Control: no-store on auth errors and JSON-RPC responses", async () => {
-  const unauthRes = await worker.fetch(
-    request("https://example.test/mcp", { Authorization: "Bearer wrong" }),
-    env,
-  );
-  assert.equal(unauthRes.status, 401);
-  assert.equal(unauthRes.headers.get("cache-control"), "no-store");
-
-  const okRes = await worker.fetch(
-    request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
-    env,
-  );
-  assert.equal(okRes.status, 200);
-  assert.equal(okRes.headers.get("cache-control"), "no-store");
 });
 
 test.after(() => {

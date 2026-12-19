@@ -15,15 +15,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mode=login
-case "${1:-}" in
-	"") mode=login ;;
-	--all) mode=all ;;
-	--check) mode=check ;;
-	*)
-		echo "usage: $0 [--all|--check]" >&2
-		exit 2
-		;;
-esac
+[ "${1:-}" = "--all" ] && mode=all
+[ "${1:-}" = "--check" ] && mode=check
 
 socket=/tmp/caddy-admin.sock
 fail=0
@@ -80,19 +73,12 @@ reload_one() {
 	return 1
 }
 
-record_fail() {
-	local rc="$1"
-	if [ "$rc" -eq 1 ] || [ "$fail" -eq 0 ]; then
-		fail="$rc"
-	fi
-}
-
 login_id=$(container_id caddy-login "${compose_login[@]}")
-reload_one "entry caddy" "$login_id" "http://127.0.0.1:14490/__health" || record_fail $?
+reload_one "entry caddy" "$login_id" "http://127.0.0.1:14490/__health" || fail=$?
 
 if [ "$mode" = all ] || [ "$mode" = check ]; then
 	gate_id=$(container_id caddy "${compose_gate[@]}")
-	reload_one "gate caddy" "$gate_id" "http://127.0.0.1:14491/__health" || record_fail $?
+	reload_one "gate caddy" "$gate_id" "http://127.0.0.1:14491/__health" || fail=$?
 fi
 
 if [ "$fail" -eq 3 ]; then
