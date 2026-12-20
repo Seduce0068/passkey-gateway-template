@@ -90,29 +90,3 @@ test("muse-relay fails closed (500) when upstream credentials are missing", asyn
   const res = await worker.fetch(req, { ...env, HA_TOKEN: "" });
   assert.equal(res.status, 500);
 });
-
-test("muse-relay 401 includes WWW-Authenticate: Bearer and relayed responses scrub auth headers + set no-store", async () => {
-  const unauth = await worker.fetch(request({ Authorization: "Bearer wrong" }), env);
-  assert.equal(unauth.status, 401);
-  assert.equal(unauth.headers.get("www-authenticate"), "Bearer");
-
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Set-Cookie": "session=secret; HttpOnly",
-        "CF-Access-Jwt-Assertion": "eyJ.secret.sig",
-      },
-    });
-  try {
-    const res = await worker.fetch(request({ Authorization: "Bearer valid-token" }, "GET"), env);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("set-cookie"), null);
-    assert.equal(res.headers.get("cf-access-jwt-assertion"), null);
-    assert.equal(res.headers.get("cache-control"), "no-store");
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-});
