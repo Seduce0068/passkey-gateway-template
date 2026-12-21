@@ -12,9 +12,9 @@ fn main() {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let staging = script_dir.join("staging_env.py");
+    let staging = script_dir.join("staging_env.rs");
 
-    let status: ExitStatus = match Command::new("python3")
+    let status: ExitStatus = match Command::new("rust-script")
         .arg(&staging)
         .args(&args)
         .status()
