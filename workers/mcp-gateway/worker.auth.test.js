@@ -2,7 +2,7 @@ import { webcrypto } from "node:crypto";
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { upstreamTimeoutMsForBody } from "./worker.js";
+import worker, { RateLimiter, upstreamTimeoutMsForBody } from "./worker.js";
 
 function allowAllLimiter() {
   return {
@@ -931,4 +931,293 @@ test("M2M client_credentials rejects whitespace-only jti with Cache-Control: no-
   assert.equal(res.status, 401);
   assert.equal(res.headers.get("cache-control"), "no-store");
   assert.equal(res.headers.get("pragma"), "no-cache");
+});
+
+test("POST /authorize redirect sets Cache-Control: no-store and Referrer-Policy: no-referrer", async () => {
+  const env = makeEnv();
+  const verifier = "test-pkce-verifier-headers-0123456789";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = Buffer.from(digest).toString("base64url");
+
+  const authForm = new FormData();
+  authForm.set("approval", env.APPROVAL_CODE);
+  authForm.set("response_type", "code");
+  authForm.set("client_id", "mcp-client-1");
+  authForm.set("redirect_uri", "https://client.example/cb");
+  authForm.set("code_challenge", challenge);
+
+  const authRes = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: authForm }),
+    env,
+  );
+  assert.equal(authRes.status, 302);
+  assert.equal(authRes.headers.get("cache-control"), "no-store");
+  assert.equal(authRes.headers.get("pragma"), "no-cache");
+  assert.equal(authRes.headers.get("referrer-policy"), "no-referrer");
+  assert.ok(new URL(authRes.headers.get("location")).searchParams.get("code"));
+});
+
+test("M2M private_key_jwt enforces nbf claim and rejects non-object payload", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-nbf", "gemini-task-vm");
+  const env = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }) });
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Future nbf beyond 30s skew must be rejected
+  const futureNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: nowSec + 60, exp: nowSec + 90, jti: "jti-nbf-future1" },
+  );
+  const f1 = new FormData();
+  f1.set("grant_type", "client_credentials");
+  f1.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f1.set("client_assertion", futureNbfJwt);
+  const r1 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f1 }), env);
+  assert.equal(r1.status, 401);
+
+  // Non-numeric nbf must be rejected
+  const badNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: "soon", exp: nowSec + 60, jti: "jti-nbf-badtype" },
+  );
+  const f2 = new FormData();
+  f2.set("grant_type", "client_credentials");
+  f2.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f2.set("client_assertion", badNbfJwt);
+  const r2 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f2 }), env);
+  assert.equal(r2.status, 401);
+
+  // Null JSON payload must return 401 cleanly (not throw 500)
+  const nullPayJwt = await signEs256Jwt(privateKey, { alg: "ES256", typ: "JWT", kid: "vm-nbf" }, null);
+  const f3 = new FormData();
+  f3.set("grant_type", "client_credentials");
+  f3.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f3.set("client_assertion", nullPayJwt);
+  const r3 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f3 }), env);
+  assert.equal(r3.status, 401);
+
+  // Valid nbf <= now + 30 must succeed
+  const okNbfJwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-nbf" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, nbf: nowSec, exp: nowSec + 60, jti: "jti-nbf-valid01" },
+  );
+  const f4 = new FormData();
+  f4.set("grant_type", "client_credentials");
+  f4.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  f4.set("client_assertion", okNbfJwt);
+  const r4 = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: f4 }), env);
+  assert.equal(r4.status, 200);
+});
+
+test("/mcp and /cli/tools responses include Cache-Control: no-store", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-cc", "gemini-task-vm");
+  const env = makeEnv({
+    CLI_TOKEN: undefined,
+    M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }),
+    UPSTREAM_SERVICE: {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-cc" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-cc-12345678" },
+  );
+  const form = new FormData();
+  form.set("grant_type", "client_credentials");
+  form.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  form.set("client_assertion", jwt);
+  const tokRes = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: form }), env);
+  const { access_token } = await tokRes.json();
+
+  const mcpRes = await worker.fetch(
+    new Request("https://gw.example/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }),
+    env,
+  );
+  assert.equal(mcpRes.status, 200);
+  assert.equal(mcpRes.headers.get("cache-control"), "no-store");
+
+  const cliRes = await worker.fetch(
+    new Request("https://gw.example/cli/tools", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${access_token}` },
+    }),
+    env,
+  );
+  assert.equal(cliRes.status, 200);
+  assert.equal(cliRes.headers.get("cache-control"), "no-store");
+});
+
+test("RateLimiter serializes concurrent limit=1 checks (no TOCTOU replay bypass) and rejects invalid params", async () => {
+  let stored;
+  const limiter = new RateLimiter({
+    storage: {
+      get: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return stored;
+      },
+      put: async (_k, v) => {
+        stored = v;
+      },
+    },
+  });
+
+  const [r1, r2] = await Promise.all([
+    limiter.fetch(new Request("https://rate/check?limit=1&window=60000")),
+    limiter.fetch(new Request("https://rate/check?limit=1&window=60000")),
+  ]);
+  const b1 = await r1.json();
+  const b2 = await r2.json();
+  assert.deepEqual([b1.allowed, b2.allowed].sort(), [false, true]);
+
+  for (const badUrl of [
+    "https://rate/check?limit=0&window=10000",
+    "https://rate/check?limit=-5&window=10000",
+    "https://rate/check?limit=NaN&window=10000",
+    "https://rate/check?limit=1&window=0",
+    "https://rate/check?limit=1&window=NaN",
+  ]) {
+    const res = await limiter.fetch(new Request(badUrl));
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).allowed, false);
+  }
+});
+
+test("upstream fetches on /mcp and /cli/tools enforce redirect: manual", async () => {
+  const observedRedirects = [];
+  const env = makeEnv({
+    CLI_TOKEN: "cli-test-secret",
+    UPSTREAM_SERVICE: {
+      fetch: async (_url, init) => {
+        observedRedirects.push(init?.redirect);
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "pc.system_status" }] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  });
+  const { access_token } = await issueTokens(env);
+
+  const mcpRes = await worker.fetch(
+    new Request("https://gw.example/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }),
+    env,
+  );
+  assert.equal(mcpRes.status, 200);
+
+  const cliRes = await worker.fetch(
+    new Request("https://gw.example/cli/tools", {
+      method: "GET",
+      headers: { Authorization: "Bearer cli-test-secret" },
+    }),
+    env,
+  );
+  assert.equal(cliRes.status, 200);
+  assert.deepEqual(observedRedirects, ["manual", "manual"]);
+});
+
+test("M2M client_credentials rejects empty string client_id instead of skipping sub check", async () => {
+  const { privateKey, publicJwk } = await generateEs256KeyPair("vm-empty-cid", "gemini-task-vm");
+  const env = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ keys: [publicJwk] }) });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-empty-cid" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-empty-cid01" },
+  );
+
+  const form = new FormData();
+  form.set("grant_type", "client_credentials");
+  form.set("client_id", "");
+  form.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+  form.set("client_assertion", jwt);
+
+  const res = await worker.fetch(new Request("https://gw.example/token", { method: "POST", body: form }), env);
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal((await res.json()).error, "invalid_client");
+});
+
+test("/authorize filters arbitrary hidden inputs and rejects whitespace-only client_id or code_challenge", async () => {
+  const env = makeEnv();
+
+  const getRes = await worker.fetch(
+    new Request(
+      "https://gw.example/authorize?response_type=code&client_id=mcp-1&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&injected=evil_val",
+    ),
+    env,
+  );
+  assert.equal(getRes.status, 200);
+  const html = await getRes.text();
+  assert.match(html, /name="client_id" value="mcp-1"/);
+  assert.doesNotMatch(html, /name="injected"/);
+  assert.doesNotMatch(html, /evil_val/);
+
+  const wsClientForm = new FormData();
+  wsClientForm.set("approval", env.APPROVAL_CODE);
+  wsClientForm.set("response_type", "code");
+  wsClientForm.set("client_id", "   ");
+  wsClientForm.set("redirect_uri", "https://client.example/cb");
+  wsClientForm.set("code_challenge", "dummy-challenge");
+  const wsClientRes = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: wsClientForm }),
+    env,
+  );
+  assert.equal(wsClientRes.status, 400);
+
+  const wsChallengeForm = new FormData();
+  wsChallengeForm.set("approval", env.APPROVAL_CODE);
+  wsChallengeForm.set("response_type", "code");
+  wsChallengeForm.set("client_id", "mcp-1");
+  wsChallengeForm.set("redirect_uri", "https://client.example/cb");
+  wsChallengeForm.set("code_challenge", "   ");
+  const wsChallengeRes = await worker.fetch(
+    new Request("https://gw.example/authorize", { method: "POST", body: wsChallengeForm }),
+    env,
+  );
+  assert.equal(wsChallengeRes.status, 400);
+});
+
+test("/mcp and /cli/* error responses include Cache-Control: no-store", async () => {
+  const env = makeEnv({ CLI_TOKEN: "cli-test-secret" });
+
+  const mcpUnauth = await worker.fetch(
+    new Request("https://gw.example/mcp", { method: "POST", body: "{}" }),
+    env,
+  );
+  assert.equal(mcpUnauth.status, 401);
+  assert.equal(mcpUnauth.headers.get("cache-control"), "no-store");
+
+  const cliUnauth = await worker.fetch(
+    new Request("https://gw.example/cli/tools", { method: "GET" }),
+    env,
+  );
+  assert.equal(cliUnauth.status, 401);
+  assert.equal(cliUnauth.headers.get("cache-control"), "no-store");
+
+  const cliBlocked = await worker.fetch(
+    new Request("https://gw.example/cli/call", {
+      method: "POST",
+      headers: { Authorization: "Bearer cli-test-secret", "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "forbidden.tool", arguments: {} }),
+    }),
+    env,
+  );
+  assert.equal(cliBlocked.status, 403);
+  assert.equal(cliBlocked.headers.get("cache-control"), "no-store");
 });

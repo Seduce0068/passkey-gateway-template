@@ -8,7 +8,7 @@ import { webcrypto } from "node:crypto";
 
 globalThis.crypto ??= webcrypto;
 
-import worker from "./worker.js";
+import worker, { RateLimiter } from "./worker.js";
 
 function request(headers = {}, method = "POST") {
   return {
@@ -89,4 +89,54 @@ test("muse-relay fails closed (500) when upstream credentials are missing", asyn
   };
   const res = await worker.fetch(req, { ...env, HA_TOKEN: "" });
   assert.equal(res.status, 500);
+});
+
+test("muse-relay 401 includes WWW-Authenticate: Bearer and relayed responses scrub auth headers + set no-store", async () => {
+  const unauth = await worker.fetch(request({ Authorization: "Bearer wrong" }), env);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("www-authenticate"), "Bearer");
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Set-Cookie": "session=secret; HttpOnly",
+        "CF-Access-Jwt-Assertion": "eyJ.secret.sig",
+      },
+    });
+  try {
+    const res = await worker.fetch(request({ Authorization: "Bearer valid-token" }, "GET"), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("set-cookie"), null);
+    assert.equal(res.headers.get("cf-access-jwt-assertion"), null);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("muse-relay RateLimiter serializes concurrent limit=1 checks and rejects invalid params", async () => {
+  let rec;
+  const limiter = new RateLimiter({
+    storage: {
+      get: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return rec;
+      },
+      put: async (_k, v) => {
+        rec = v;
+      },
+    },
+  });
+  const [r1, r2] = await Promise.all([
+    limiter.fetch({ url: "https://rate/check?limit=1&window=60000" }),
+    limiter.fetch({ url: "https://rate/check?limit=1&window=60000" }),
+  ]);
+  assert.deepEqual([(await r1.json()).allowed, (await r2.json()).allowed].sort(), [false, true]);
+
+  const bad = await limiter.fetch({ url: "https://rate/check?limit=-1&window=10000" });
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).allowed, false);
 });

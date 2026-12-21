@@ -57,7 +57,7 @@
 		# パスのみを検査する（2026-12-05: 従来は {http.request.uri} を見ていたため、
 		# 添付の mediaType=image%2Fpng など正当なクエリの %2F まで 404 にしていた）。
 		# パス側の //・/./・%2f・%2e・%5c・\ によるゲート迂回は拒否する。
-		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("\\")
+		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("/../") || {http.request.uri.path}.endsWith("/..") || {http.request.uri.path}.endsWith("/.") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("%00") || {http.request.uri.path}.contains("\\")
 		handle @odd_uri {
 			respond "不正なパスです。 / Invalid path." 404
 		}
@@ -386,7 +386,7 @@
 			header Content-Type "text/html; charset=utf-8"
 			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
 		}
-		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("\\")
+		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("/../") || {http.request.uri.path}.endsWith("/..") || {http.request.uri.path}.endsWith("/.") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("%00") || {http.request.uri.path}.contains("\\")
 		handle @odd_uri {
 			respond "不正なパスです。 / Invalid path." 404
 		}
@@ -472,12 +472,12 @@
 			header Content-Type "text/html; charset=utf-8"
 			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://term.example.invalid/>https://term.example.invalid/</a> です。</p></body></html>" 400
 		}
-		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("\\")
+		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("/../") || {http.request.uri.path}.endsWith("/..") || {http.request.uri.path}.endsWith("/.") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("%00") || {http.request.uri.path}.contains("\\")
 		handle @odd_uri {
 			respond "不正なパスです。 / Invalid path." 404
 		}
 		# PWA 静的シェル資産のみ認証バイパス（WebAPK 生成・コールド起動用）
-		@term_pwa_assets path /manifest.webmanifest /sw.js /icon.svg
+		@term_pwa_assets path /manifest.webmanifest /sw.js /icon.svg /icon-192.png /icon-512.png
 		handle @term_pwa_assets {
 			header Cache-Control "no-store"
 			root * /srv/term-pwa

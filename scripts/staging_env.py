@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import base64
 import os
-from pathlib import Path
 import secrets
 import stat
 import sys
+from pathlib import Path
 
 
 class UnsafeState(ValueError):
@@ -101,9 +101,12 @@ def prepare(root: Path) -> list[str]:
             continue
         # Losing the Pocket ID key must never silently orphan an existing database.
         data = root / "data" / "pocket-id"
-        if field == "ENCRYPTION_KEY" and os.path.lexists(data):
-            if data.is_symlink() or not data.is_dir() or any(data.iterdir()):
-                raise UnsafeState("Pocket ID data exists but its key is missing; restore the key first")
+        if (
+            field == "ENCRYPTION_KEY"
+            and os.path.lexists(data)
+            and (data.is_symlink() or not data.is_dir() or any(data.iterdir()))
+        ):
+            raise UnsafeState("Pocket ID data exists but its key is missing; restore the key first")
         template = parent / f"{name}.example"
         if template.is_symlink() or not template.is_file():
             raise UnsafeState("credential template is missing or is a symlink")

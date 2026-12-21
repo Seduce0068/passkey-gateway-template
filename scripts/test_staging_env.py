@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Regression tests using only disposable credential directories."""
 import base64
-import contextlib
-import io
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 from staging_env import UnsafeState, prepare, values
 

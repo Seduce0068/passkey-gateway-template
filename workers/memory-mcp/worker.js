@@ -282,10 +282,16 @@ const READ_ONLY_OPS = new Set(["read_graph", "search_nodes", "open_nodes"]);
 export class MemoryStore {
   constructor(state) {
     this.state = state;
+    this._lock = Promise.resolve();
   }
-  async fetch(request) {
+  fetch(request) {
+    const run = this._lock.then(() => this._handle(request));
+    this._lock = run.catch(() => {});
+    return run;
+  }
+  async _handle(request) {
     const body = await request.json();
-    let graph = (await this.state.storage.get("graph")) || emptyGraph();
+    const graph = (await this.state.storage.get("graph")) || emptyGraph();
     const result = applyOp(graph, body.op, body.args || {});
     if (!READ_ONLY_OPS.has(body.op)) {
       await this.state.storage.put("graph", graph);
@@ -297,11 +303,22 @@ export class MemoryStore {
 export class RateLimiter {
   constructor(state) {
     this.state = state;
+    this._lock = Promise.resolve();
   }
-  async fetch(request) {
+  fetch(request) {
+    const run = this._lock.then(() => this._handle(request));
+    this._lock = run.catch(() => {});
+    return run;
+  }
+  async _handle(request) {
     const url = new URL(request.url);
-    const limit = Number(url.searchParams.get("limit") || 120);
-    const windowMs = Number(url.searchParams.get("window") || 10000);
+    const rawLimit = url.searchParams.get("limit");
+    const rawWindow = url.searchParams.get("window");
+    const limit = rawLimit === null ? 120 : Number(rawLimit);
+    const windowMs = rawWindow === null ? 10000 : Number(rawWindow);
+    if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(windowMs) || windowMs < 1) {
+      return Response.json({ allowed: false }, { status: 400 });
+    }
     const now = Date.now();
     let rec = await this.state.storage.get("rec");
     if (!rec || now - rec.start >= windowMs) rec = { start: now, count: 0 };
@@ -379,7 +396,7 @@ export default {
     if (!(await checkRate(env, ip))) {
       return new Response(JSON.stringify({ error: "too many requests" }), {
         status: 429,
-        headers: { "Content-Type": "application/json", "Retry-After": "10" },
+        headers: { "Content-Type": "application/json", "Retry-After": "10", "Cache-Control": "no-store" },
       });
     }
 
@@ -388,7 +405,7 @@ export default {
     if (!env.MEMORY_TOKEN || !(await timingSafeEqualStr(token, env.MEMORY_TOKEN))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
-        headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" },
+        headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
       });
     }
 
@@ -398,13 +415,13 @@ export default {
     } catch {
       return new Response(JSON.stringify(jsonRpcError(null, -32700, "parse error")), {
         status: 400,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
     }
     if (Array.isArray(body) && body.length === 0) {
       return new Response(JSON.stringify(jsonRpcError(null, -32600, "empty batch")), {
         status: 400,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
     }
     const messages = Array.isArray(body) ? body : [body];
@@ -413,9 +430,9 @@ export default {
       const res = await handle(m, env);
       if (res) out.push(res);
     }
-    if (out.length === 0) return new Response(null, { status: 202 });
+    if (out.length === 0) return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });
     return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]), {
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
     });
   },
 };

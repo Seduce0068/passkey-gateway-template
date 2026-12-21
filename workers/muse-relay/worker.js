@@ -9,17 +9,25 @@ const RATE_WINDOW_MS = 10000; // per 10s per IP
 const encoder = new TextEncoder();
 const UPSTREAM_TIMEOUT_MS = 25000;
 
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function isSafeApiPath(pathname) {
   if (!pathname.startsWith("/api/")) return false;
   // Reject encoded slashes, backslashes, dot-segments, or control characters that could escape /api/ upstream.
-  if (/%2e|%2f|%5c|\\|[\x00-\x1f\x7f]/i.test(pathname)) return false;
+  if (/%2e|%2f|%5c|\\/i.test(pathname) || hasControlChar(pathname)) return false;
   let decoded;
   try {
     decoded = decodeURIComponent(pathname);
   } catch {
     return false;
   }
-  if (!decoded.startsWith("/api/") || decoded.includes("\\") || /[\x00-\x1f\x7f]/.test(decoded)) return false;
+  if (!decoded.startsWith("/api/") || decoded.includes("\\") || hasControlChar(decoded)) return false;
   const segments = decoded.split("/");
   return !segments.some((seg) => seg === "." || seg === "..");
 }
@@ -43,12 +51,24 @@ async function safeEqual(a, b) {
 export class RateLimiter {
   constructor(state) {
     this.state = state;
+    this._lock = Promise.resolve();
   }
 
-  async fetch(request) {
+  fetch(request) {
+    const run = this._lock.then(() => this._handle(request));
+    this._lock = run.catch(() => {});
+    return run;
+  }
+
+  async _handle(request) {
     const url = new URL(request.url);
-    const limit = Number(url.searchParams.get("limit") || RATE_LIMIT);
-    const windowMs = Number(url.searchParams.get("window") || RATE_WINDOW_MS);
+    const rawLimit = url.searchParams.get("limit");
+    const rawWindow = url.searchParams.get("window");
+    const limit = rawLimit === null ? RATE_LIMIT : Number(rawLimit);
+    const windowMs = rawWindow === null ? RATE_WINDOW_MS : Number(rawWindow);
+    if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(windowMs) || windowMs < 1) {
+      return Response.json({ allowed: false, retryAfter: 1, count: 0 }, { status: 400 });
+    }
     const now = Date.now();
     let rec = await this.state.storage.get("rec");
     if (!rec || now - rec.start >= windowMs) {
@@ -66,7 +86,7 @@ async function checkRate(env, ip) {
     const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(ip));
     const res = await stub.fetch(`https://rate/check?limit=${RATE_LIMIT}&window=${RATE_WINDOW_MS}`);
     return await res.json();
-  } catch (e) {
+  } catch {
     // 制限側の障害で本経路を止めない（fail-open）
     return { allowed: true };
   }
@@ -90,7 +110,7 @@ export default {
 
     const auth = request.headers.get("Authorization") || "";
     if (!env.RELAY_TOKEN || !(await safeEqual(auth, `Bearer ${env.RELAY_TOKEN}`))) {
-      return new Response("unauthorized", { status: 401 });
+      return new Response("unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
     }
 
     const readOnly = env.ALLOW_WRITE === "false";
@@ -129,6 +149,7 @@ export default {
     const out = new Headers(res.headers);
     out.delete("set-cookie");
     out.delete("cf-access-jwt-assertion");
+    out.set("Cache-Control", "no-store");
     return new Response(res.body, { status: res.status, headers: out });
   },
 };

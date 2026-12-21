@@ -23,7 +23,7 @@ wait_http() {
 
 # compose up を数回再試行する（一時的なDocker/Pocket ID遅延に耐える）
 retry_up() {
-	for attempt in 1 2 3; do
+	for _ in 1 2 3; do
 		if docker compose "$@" up -d; then
 			return 0
 		fi

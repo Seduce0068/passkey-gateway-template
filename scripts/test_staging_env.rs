@@ -4,8 +4,8 @@
 //! Regression tests using only disposable credential directories.
 //! Rust port of scripts/test_staging_env.py.
 //!
-//! Drives scripts/staging_env.rs via rust-script as a subprocess exactly as
-//! the CLI does and
+//! The implementation under test (staging_env.py) is not in this port's write
+//! scope, so the harness drives it as a subprocess exactly as the CLI does and
 //! asserts the same observable behaviour: exit status, refusal message, file
 //! modes, bytes, and that no generated secret is ever printed.
 
@@ -85,12 +85,12 @@ impl Fixture {
     }
 
     fn prepare(&self) -> Output {
-        Command::new("rust-script")
-            .arg(self.base.join("scripts").join("staging_env.rs"))
+        Command::new("python3")
+            .arg(self.base.join("scripts").join("staging_env.py"))
             .arg("--root")
             .arg(&self.root)
             .output()
-            .expect("run staging_env.rs")
+            .expect("run staging_env.py")
     }
 }
 
