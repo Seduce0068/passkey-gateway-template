@@ -194,7 +194,11 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
     logReject("m2m_jwt_decode_error");
     return null;
   }
-  if (header?.alg !== "ES256") {
+  if (!header || typeof header !== "object" || Array.isArray(header) || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    logReject("m2m_jwt_malformed");
+    return null;
+  }
+  if (header.alg !== "ES256") {
     logReject("m2m_jwt_bad_alg");
     return null;
   }
@@ -255,6 +259,12 @@ async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = nu
   if (nowSec > payload.exp || payload.exp <= payload.iat || payload.iat > nowSec + 30 || payload.exp - payload.iat > 120) {
     logReject("m2m_jwt_lifetime_invalid");
     return null;
+  }
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || nowSec + 30 < payload.nbf) {
+      logReject("m2m_jwt_not_yet_valid");
+      return null;
+    }
   }
   if (typeof payload.jti !== "string" || payload.jti.trim().length < 8) {
     logReject("m2m_jwt_missing_jti");
@@ -353,9 +363,20 @@ function protectedResourceMetadata(origin) {
   };
 }
 
+const AUTHORIZE_HIDDEN_KEYS = new Set([
+  "response_type",
+  "client_id",
+  "redirect_uri",
+  "state",
+  "scope",
+  "code_challenge",
+  "code_challenge_method",
+  "resource",
+]);
+
 function authorizePage(params, error = "") {
   const hidden = Object.entries(params)
-    .filter(([k]) => k !== "approval")
+    .filter(([k, v]) => AUTHORIZE_HIDDEN_KEYS.has(k) && typeof v === "string")
     .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
     .join("\n");
   return new Response(
@@ -414,7 +435,7 @@ function filterBody(text, contentType, allow) {
       .map((line) => {
         if (!line.startsWith("data: ")) return line;
         try {
-          return "data: " + JSON.stringify(filterResponse(JSON.parse(line.slice(6)), allow));
+          return `data: ${JSON.stringify(filterResponse(JSON.parse(line.slice(6)), allow))}`;
         } catch {
           return line;
         }
@@ -535,7 +556,7 @@ async function fetchUpstreamWithRetry(
       await new Promise((r) => setTimeout(r, 250 * attempt));
     }
     try {
-      const reqInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) };
+      const reqInit = { redirect: "manual", ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) };
       const resp = await fetcher(url, reqInit);
       if (!idempotent || (resp.status !== 502 && resp.status !== 503 && resp.status !== 504)) {
         if (lastResp) await lastResp.body?.cancel().catch(() => {});
@@ -586,11 +607,22 @@ async function callUpstreamMcpRpc(env, rpcBody) {
 export class RateLimiter {
   constructor(state) {
     this.state = state;
+    this._lock = Promise.resolve();
   }
-  async fetch(request) {
+  fetch(request) {
+    const run = this._lock.then(() => this._handle(request));
+    this._lock = run.catch(() => {});
+    return run;
+  }
+  async _handle(request) {
     const url = new URL(request.url);
-    const limit = Number(url.searchParams.get("limit") || 120);
-    const windowMs = Number(url.searchParams.get("window") || 10000);
+    const rawLimit = url.searchParams.get("limit");
+    const rawWindow = url.searchParams.get("window");
+    const limit = rawLimit === null ? 120 : Number(rawLimit);
+    const windowMs = rawWindow === null ? 10000 : Number(rawWindow);
+    if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(windowMs) || windowMs < 1) {
+      return Response.json({ allowed: false }, { status: 400 });
+    }
     const now = Date.now();
     let rec = await this.state.storage.get("rec");
     if (!rec || now - rec.start >= windowMs) rec = { start: now, count: 0 };
@@ -680,31 +712,47 @@ export default {
         logReject("authorize_rate_limited");
         return new Response("too many authorization attempts", { status: 429 });
       }
-      if (!env.APPROVAL_CODE || !(await timingSafeEqualStr(params.approval, env.APPROVAL_CODE))) return authorizePage(params, "承認コードが違います");
+      const approval = typeof params.approval === "string" ? params.approval : "";
+      if (!env.APPROVAL_CODE || !(await timingSafeEqualStr(approval, env.APPROVAL_CODE))) return authorizePage(params, "承認コードが違います");
+      const clientId = typeof params.client_id === "string" ? params.client_id.trim() : "";
+      const codeChallenge = typeof params.code_challenge === "string" ? params.code_challenge.trim() : "";
+      const codeChallengeMethod = typeof params.code_challenge_method === "string" ? params.code_challenge_method : "";
       if (
         params.response_type !== "code" ||
-        !params.client_id ||
+        !clientId ||
         !isAllowedRedirectUri(params.redirect_uri, env) ||
-        !params.code_challenge ||
-        (params.code_challenge_method && params.code_challenge_method !== "S256")
+        !codeChallenge ||
+        (params.code_challenge_method !== undefined && typeof params.code_challenge_method !== "string") ||
+        (codeChallengeMethod && codeChallengeMethod !== "S256")
       ) {
         logReject("invalid_authorize_request");
-        return new Response("invalid request", { status: 400 });
+        return new Response("invalid request", { status: 400, headers: TOKEN_NO_STORE_HEADERS });
+      }
+      if (!env.TOKEN_SECRET || typeof env.TOKEN_SECRET !== "string") {
+        logReject("missing_token_secret");
+        return new Response("gateway misconfigured", { status: 500, headers: TOKEN_NO_STORE_HEADERS });
       }
       const code = await signToken(env.TOKEN_SECRET, {
         t: "code",
         v: tokVer,
         jti: crypto.randomUUID(),
-        cid: params.client_id,
+        cid: clientId,
         ru: params.redirect_uri,
-        cc: params.code_challenge,
+        cc: codeChallenge,
         exp: Date.now() + AUTH_CODE_TTL_MS,
       });
       const to = new URL(params.redirect_uri);
       to.searchParams.set("code", code);
-      if (params.state) to.searchParams.set("state", params.state);
+      if (typeof params.state === "string" && params.state) to.searchParams.set("state", params.state);
       to.searchParams.set("iss", origin);
-      return Response.redirect(to.toString(), 302);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: to.toString(),
+          ...TOKEN_NO_STORE_HEADERS,
+          "Referrer-Policy": "no-referrer",
+        },
+      });
     }
 
     if (url.pathname === "/token" && request.method === "POST") {
@@ -719,7 +767,7 @@ export default {
       const secret = env.TOKEN_SECRET;
       if (grant === "authorization_code") {
         const payload = await verifyToken(secret, form.get("code"), tokVer);
-        if (!payload || payload.t !== "code") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (payload?.t !== "code") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
         if (typeof payload.jti !== "string" || payload.jti.trim().length < 8) {
           logReject("auth_code_missing_jti");
           return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
@@ -757,7 +805,7 @@ export default {
       }
       if (grant === "refresh_token") {
         const payload = await verifyToken(secret, form.get("refresh_token"), tokVer);
-        if (!payload || payload.t !== "rt") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (payload?.t !== "rt") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
         const clientId = form.get("client_id");
         if (payload.cid && clientId !== null && payload.cid !== clientId) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
         const now = Date.now();
@@ -795,12 +843,20 @@ export default {
           return json({ error: "invalid_client" }, 401, TOKEN_NO_STORE_HEADERS);
         }
         const assertion = form.get("client_assertion");
-        const clientId = form.get("client_id");
-        const verified = await verifyPrivateKeyJwt(assertion, origin, env, clientId ? String(clientId) : null);
+        const rawClientId = form.get("client_id");
+        if (rawClientId !== null && (typeof rawClientId !== "string" || rawClientId.trim().length === 0)) {
+          logReject("m2m_jwt_client_id_mismatch");
+          return json({ error: "invalid_client" }, 401, TOKEN_NO_STORE_HEADERS);
+        }
+        const verified = await verifyPrivateKeyJwt(assertion, origin, env, rawClientId);
         if (!verified) return json({ error: "invalid_client" }, 401, TOKEN_NO_STORE_HEADERS);
         if (!(await checkRate(env, `jti:${verified.sub}:${verified.jti}`, { limit: 1, windowMs: M2M_JTI_WINDOW_MS, failClosed: true }))) {
           logReject("m2m_jwt_replayed", { sub: verified.sub });
           return json({ error: "invalid_client" }, 401, TOKEN_NO_STORE_HEADERS);
+        }
+        if (!secret || typeof secret !== "string") {
+          logReject("missing_token_secret");
+          return json({ error: "server_error" }, 500, TOKEN_NO_STORE_HEADERS);
         }
         const now = Date.now();
         const ttlSecs = m2mAccessTokenTtlSecs(env);
@@ -821,13 +877,14 @@ export default {
     if (url.pathname === "/mcp") {
       const auth = request.headers.get("Authorization") || "";
       const payload = await verifyToken(env.TOKEN_SECRET, auth.startsWith("Bearer ") ? auth.slice(7) : "", tokVer);
-      if (!payload || payload.t !== "at") {
+      if (payload?.t !== "at") {
         const hasBearer = auth.startsWith("Bearer ") && auth.length > 7;
         const wwwAuth = hasBearer
           ? `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource"`
           : `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`;
         return json({ error: "unauthorized" }, 401, {
           "WWW-Authenticate": wwwAuth,
+          ...TOKEN_NO_STORE_HEADERS,
         });
       }
 
@@ -837,6 +894,7 @@ export default {
         return json(
           { jsonrpc: "2.0", id: null, error: { code: -32603, message: "gateway misconfigured" } },
           500,
+          TOKEN_NO_STORE_HEADERS,
         );
       }
       const headers = new Headers();
@@ -855,10 +913,10 @@ export default {
             parsedBody = JSON.parse(bodyText);
           } catch {
             logReject("mcp_invalid_json");
-            return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+            return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400, TOKEN_NO_STORE_HEADERS);
           }
           const blocked = guardRequest(parsedBody, allow);
-          if (blocked) return json(blocked);
+          if (blocked) return json(blocked, 200, TOKEN_NO_STORE_HEADERS);
         }
         init.body = bodyText;
       }
@@ -875,12 +933,14 @@ export default {
         return json(
           { jsonrpc: "2.0", id: null, error: { code: -32000, message: "upstream unavailable" } },
           502,
+          TOKEN_NO_STORE_HEADERS,
         );
       }
       const ctype = upstream.headers.get("content-type") || "";
       const text = await upstream.text();
       const out = new Headers();
       out.set("Content-Type", ctype || "application/json");
+      out.set("Cache-Control", "no-store");
       const sid = upstream.headers.get("Mcp-Session-Id");
       if (sid) out.set("Mcp-Session-Id", sid);
       return new Response(filterBody(text, ctype, allow), { status: upstream.status, headers: out });
@@ -895,16 +955,16 @@ export default {
       const oauthPayload = !staticOk && token ? await verifyToken(env.TOKEN_SECRET, token, tokVer) : null;
       const oauthOk = Boolean(oauthPayload && oauthPayload.t === "at" && oauthPayload.m2m === true);
       if (!staticOk && !oauthOk) {
-        return json({ error: "unauthorized" }, 401);
+        return json({ error: "unauthorized" }, 401, TOKEN_NO_STORE_HEADERS);
       }
       const allow = parseAllowedTools(env);
 
       if (url.pathname === "/cli/tools" && request.method === "GET") {
         const { parsed } = await callUpstreamMcpRpc(env, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
         if (!parsed || parsed.error || !Array.isArray(parsed.result?.tools)) {
-          return json({ error: "upstream_error", detail: parsed?.error || null }, 502);
+          return json({ error: "upstream_error", detail: parsed?.error || null }, 502, TOKEN_NO_STORE_HEADERS);
         }
-        return json({ tools: parsed.result.tools.filter((t) => allow.has(t.name)) });
+        return json({ tools: parsed.result.tools.filter((t) => allow.has(t.name)) }, 200, TOKEN_NO_STORE_HEADERS);
       }
 
       if (request.method === "POST") {
@@ -916,10 +976,10 @@ export default {
           try {
             bodyObj = rawBody ? JSON.parse(rawBody) : {};
           } catch {
-            return json({ error: "invalid JSON body" }, 400);
+            return json({ error: "invalid JSON body" }, 400, TOKEN_NO_STORE_HEADERS);
           }
           if (!bodyObj || typeof bodyObj !== "object" || Array.isArray(bodyObj)) {
-            return json({ error: "request body must be a JSON object" }, 400);
+            return json({ error: "request body must be a JSON object" }, 400, TOKEN_NO_STORE_HEADERS);
           }
           toolName = typeof bodyObj.name === "string" ? bodyObj.name : "";
           args = bodyObj.arguments === undefined ? {} : bodyObj.arguments;
@@ -927,22 +987,22 @@ export default {
           try {
             toolName = decodeURIComponent(url.pathname.slice("/cli/".length));
           } catch {
-            return new Response("not found", { status: 404 });
+            return new Response("not found", { status: 404, headers: TOKEN_NO_STORE_HEADERS });
           }
-          if (!toolName || toolName.includes("/")) return new Response("not found", { status: 404 });
+          if (!toolName || toolName.includes("/")) return new Response("not found", { status: 404, headers: TOKEN_NO_STORE_HEADERS });
           if (rawBody) {
             try {
               args = JSON.parse(rawBody);
             } catch {
-              return json({ error: "invalid JSON body" }, 400);
+              return json({ error: "invalid JSON body" }, 400, TOKEN_NO_STORE_HEADERS);
             }
           }
         }
         if (!toolName || !allow.has(toolName)) {
-          return json({ error: "tool not allowed", tool: toolName }, 403);
+          return json({ error: "tool not allowed", tool: toolName }, 403, TOKEN_NO_STORE_HEADERS);
         }
         if (!args || typeof args !== "object" || Array.isArray(args)) {
-          return json({ error: "arguments must be a JSON object" }, 400);
+          return json({ error: "arguments must be a JSON object" }, 400, TOKEN_NO_STORE_HEADERS);
         }
         const { parsed } = await callUpstreamMcpRpc(env, {
           jsonrpc: "2.0",
@@ -950,17 +1010,17 @@ export default {
           method: "tools/call",
           params: { name: toolName, arguments: args },
         });
-        if (!parsed) return json({ error: "upstream_invalid_response" }, 502);
-        if (parsed.error) return json({ ok: false, tool: toolName, error: parsed.error }, 502);
+        if (!parsed) return json({ error: "upstream_invalid_response" }, 502, TOKEN_NO_STORE_HEADERS);
+        if (parsed.error) return json({ ok: false, tool: toolName, error: parsed.error }, 502, TOKEN_NO_STORE_HEADERS);
         const result = parsed.result || {};
         const content = Array.isArray(result.content) ? result.content : [];
         const text = content
           .filter((c) => c && c.type === "text" && typeof c.text === "string")
           .map((c) => c.text)
           .join("\n");
-        return json({ ok: !result.isError, tool: toolName, text, result });
+        return json({ ok: !result.isError, tool: toolName, text, result }, 200, TOKEN_NO_STORE_HEADERS);
       }
-      return json({ error: "method_not_allowed" }, 405);
+      return json({ error: "method_not_allowed" }, 405, TOKEN_NO_STORE_HEADERS);
     }
 
     return new Response("not found", { status: 404 });

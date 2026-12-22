@@ -15,8 +15,15 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mode=login
-[ "${1:-}" = "--all" ] && mode=all
-[ "${1:-}" = "--check" ] && mode=check
+case "${1:-}" in
+	"") mode=login ;;
+	--all) mode=all ;;
+	--check) mode=check ;;
+	*)
+		echo "usage: $0 [--all|--check]" >&2
+		exit 2
+		;;
+esac
 
 socket=/tmp/caddy-admin.sock
 fail=0
@@ -60,8 +67,8 @@ reload_one() {
 		return 1
 	fi
 	# reload 直後の反映確認（最大 5 秒）
-	local i code
-	for i in 1 2 3 4 5; do
+	local code
+	for _ in 1 2 3 4 5; do
 		code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 "$health" 2>/dev/null || true)
 		[ "$code" = 200 ] && {
 			say "$label" "OK (reloaded, $health 200)"
@@ -73,12 +80,19 @@ reload_one() {
 	return 1
 }
 
+record_fail() {
+	local rc="$1"
+	if [ "$rc" -eq 1 ] || [ "$fail" -eq 0 ]; then
+		fail="$rc"
+	fi
+}
+
 login_id=$(container_id caddy-login "${compose_login[@]}")
-reload_one "entry caddy" "$login_id" "http://127.0.0.1:14490/__health" || fail=$?
+reload_one "entry caddy" "$login_id" "http://127.0.0.1:14490/__health" || record_fail $?
 
 if [ "$mode" = all ] || [ "$mode" = check ]; then
 	gate_id=$(container_id caddy "${compose_gate[@]}")
-	reload_one "gate caddy" "$gate_id" "http://127.0.0.1:14491/__health" || fail=$?
+	reload_one "gate caddy" "$gate_id" "http://127.0.0.1:14491/__health" || record_fail $?
 fi
 
 if [ "$fail" -eq 3 ]; then

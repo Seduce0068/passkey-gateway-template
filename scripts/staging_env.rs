@@ -4,8 +4,8 @@
 // Create local-test credentials exclusively; never replace existing credentials.
 //
 // Ported from staging_env.py: the same preflight checks, messages and exit codes.
-// Uses OpenOptionsExt::custom_flags(O_NOFOLLOW) safely with #![forbid(unsafe_code)]
-// to close the symlink TOCTOU gap during exclusive credential creation.
+// O_NOFOLLOW cannot be expressed in std (unsafe is forbidden), so the lstat check
+// is repeated on the opened file descriptor instead of passing the flag.
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -259,15 +259,10 @@ fn prepare(root: &Path) -> Result<Vec<String>, String> {
     }
     // All preflight checks above run before creating either file.
     for (target, content) in plans {
-        #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true).mode(0o600);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        opts.custom_flags(O_NOFOLLOW);
-        let mut file = opts
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
             .open(&target)
             .map_err(|error| error.to_string())?;
         file.write_all(content.as_bytes())

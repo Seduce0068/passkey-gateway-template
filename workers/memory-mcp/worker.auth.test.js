@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 
 globalThis.crypto ??= webcrypto;
 
-import worker, { MemoryStore } from "./worker.js";
+import worker, { MemoryStore, RateLimiter } from "./worker.js";
 
 const originalResponse = globalThis.Response;
 const originalHeaders = globalThis.Headers;
@@ -32,7 +32,7 @@ globalThis.Response = class Response {
 
 globalThis.Headers = class Headers {
   constructor(init = {}) {
-    this.map = new Map(Object.entries(init));
+    this.map = new Map(Object.entries(init).map(([k, v]) => [String(k).toLowerCase(), String(v)]));
   }
   get(name) {
     return this.map.get(String(name).toLowerCase()) ?? null;
@@ -146,6 +146,65 @@ test("MemoryStore skips storage.put on read-only ops and persists on write ops",
   });
   assert.equal(writeRes.status, 200);
   assert.equal(putCalls, 1);
+});
+
+test("memory-mcp sets Cache-Control: no-store on auth errors and JSON-RPC responses", async () => {
+  const unauthRes = await worker.fetch(
+    request("https://example.test/mcp", { Authorization: "Bearer wrong" }),
+    env,
+  );
+  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get("cache-control"), "no-store");
+
+  const okRes = await worker.fetch(
+    request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+    env,
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get("cache-control"), "no-store");
+});
+
+test("MemoryStore and RateLimiter serialize concurrent calls without lost writes or TOCTOU bypass", async () => {
+  let graph = { entities: [], relations: [] };
+  const store = new MemoryStore({
+    storage: {
+      get: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return structuredClone(graph);
+      },
+      put: async (_k, v) => {
+        graph = structuredClone(v);
+      },
+    },
+  });
+
+  await Promise.all([
+    store.fetch({ json: async () => ({ op: "create_entities", args: { entities: [{ name: "a", entityType: "t", observations: ["1"] }] } }) }),
+    store.fetch({ json: async () => ({ op: "create_entities", args: { entities: [{ name: "b", entityType: "t", observations: ["2"] }] } }) }),
+  ]);
+  assert.deepEqual(graph.entities.map((e) => e.name).sort(), ["a", "b"]);
+
+  let rec;
+  const limiter = new RateLimiter({
+    storage: {
+      get: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return rec;
+      },
+      put: async (_k, v) => {
+        rec = v;
+      },
+    },
+  });
+  const [r1, r2] = await Promise.all([
+    limiter.fetch({ url: "https://rate/check?limit=1&window=60000" }),
+    limiter.fetch({ url: "https://rate/check?limit=1&window=60000" }),
+  ]);
+  assert.deepEqual([(await r1.json()).allowed, (await r2.json()).allowed].sort(), [false, true]);
+
+  const bad = await limiter.fetch({ url: "https://rate/check?limit=0&window=10000" });
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).allowed, false);
 });
 
 test.after(() => {

@@ -14,9 +14,9 @@ loc()  { curl -q --noproxy '*' -s -D- -o /dev/null --max-time 4 "$@" 2>/dev/null
 
 echo "== ホスト検査（4 入口）"
 for pair in "18889 $P" "14443 $I" "14445 $P" "14446 $C"; do
-	set -- $pair
-	c=$(code -H "Host: attacker.invalid" "http://127.0.0.1:$1/")
-	[ "$c" = 400 ] && ok ":${1} 不正ホスト=400" || ng ":${1} 不正ホスト=${c}"
+	read -r port _host <<<"$pair"
+	c=$(code -H "Host: attacker.invalid" "http://127.0.0.1:$port/")
+	if [ "$c" = 400 ]; then ok ":${port} 不正ホスト=400"; else ng ":${port} 不正ホスト=${c}"; fi
 done
 
 echo "== 認証リダイレクト"
@@ -28,39 +28,39 @@ case "$l" in *"rd=https://$P/deep/path"*) ok "ディープリンク保持";; *) 
 echo "== 未認証許可パス"
 for u in /sw.js /manifest.webmanifest /icon-192.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-512.png; do
 	c=$(code "https://$P$u")
-	[ "$c" = 200 ] && ok "$u=200" || ng "$u=$c (期待 200)"
+	if [ "$c" = 200 ]; then ok "$u=200"; else ng "$u=$c (期待 200)"; fi
 done
 for u in /api/status /sessions /pwa/x.json /_assets/app.js; do
 	c=$(code "https://$P$u")
-	[ "$c" = 302 ] && ok "$u=302（要認証）" || ng "$u=$c (期待 302)"
+	if [ "$c" = 302 ]; then ok "$u=302（要認証）"; else ng "$u=$c (期待 302)"; fi
 done
 
 echo "== ログアウト"
 c=$(code -H "Host: $P" -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Dest: image' http://127.0.0.1:14445/logout)
-[ "$c" = 403 ] && ok "画像経由の /logout=403" || ng "画像経由の /logout=${c}"
+if [ "$c" = 403 ]; then ok "画像経由の /logout=403"; else ng "画像経由の /logout=${c}"; fi
 c=$(code -H "Host: $P" -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Dest: document' http://127.0.0.1:14445/logout)
-[ "$c" = 302 ] && ok "リンク経由の /logout=302" || ng "リンク経由の /logout=${c}"
+if [ "$c" = 302 ]; then ok "リンク経由の /logout=302"; else ng "リンク経由の /logout=${c}"; fi
 c=$(code -H "Host: $P" http://127.0.0.1:14445/logged-out)
-[ "$c" = 200 ] && ok "/logged-out=200" || ng "/logged-out=${c}"
+if [ "$c" = 200 ]; then ok "/logged-out=200"; else ng "/logged-out=${c}"; fi
 
 echo "== ログアウト（code ホスト）"
 c=$(code -H "Host: $C" -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Dest: image' http://127.0.0.1:14446/logout)
-[ "$c" = 403 ] && ok "code 画像経由=403" || ng "code 画像経由=${c}"
+if [ "$c" = 403 ]; then ok "code 画像経由=403"; else ng "code 画像経由=${c}"; fi
 c=$(code -H "Host: $C" http://127.0.0.1:14446/logged-out)
-[ "$c" = 200 ] && ok "code /logged-out=200" || ng "code /logged-out=${c}"
+if [ "$c" = 200 ]; then ok "code /logged-out=200"; else ng "code /logged-out=${c}"; fi
 l=$(loc -H "Host: $C" "http://127.0.0.1:14446/auth/connect/dummy")
 case "$l" in *"rd=https://$C/auth/connect/dummy"*) ok "code ペアリングパス保持";; *) ng "code パス先=${l:-none}";; esac
 
 echo "== セキュリティヘッダ"
 h=$(curl -q --noproxy '*' -s -D- -o /dev/null --max-time 4 -H "Host: $P" -H 'Host: attacker.invalid' http://127.0.0.1:14445/ 2>/dev/null)
-echo "$h" | grep -qi 'x-content-type-options: nosniff' && ok "400 に nosniff" || ng "400 に nosniff なし"
-echo "$h" | grep -qi 'strict-transport-security' && ok "400 に HSTS" || ng "400 に HSTS なし"
+if grep -qi 'x-content-type-options: nosniff' <<<"$h"; then ok "400 に nosniff"; else ng "400 に nosniff なし"; fi
+if grep -qi 'strict-transport-security' <<<"$h"; then ok "400 に HSTS"; else ng "400 に HSTS なし"; fi
 
 echo "== 公開エンドポイント"
 for hp in "$P 302" "$I 200" "$C 302"; do
-	set -- $hp
-	c=$(code "https://$1/")
-	[ "$c" = "$2" ] && ok "$1=$c" || ng "$1=$c (期待 $2)"
+	read -r host expect <<<"$hp"
+	c=$(code "https://$host/")
+	if [ "$c" = "$expect" ]; then ok "$host=$c"; else ng "$host=$c (期待 $expect)"; fi
 done
 
 [ "$fail" -eq 0 ] && echo "== RESULT: PASS ==" || echo "== RESULT: FAIL =="

@@ -201,8 +201,8 @@
 
 	
 
-	# 他サイトからの強制ログアウトを拒否
-	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document"
+	# 他サイトからの強制ログアウトを拒否（navigate モードの遷移は許可し :14445 と整合）
+	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
 	handle @cross_logout {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
 	}
@@ -293,6 +293,12 @@
 	handle @wrong_host_ha {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$HA_HOST:invalid.invalid}/>https://{$HA_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$HA_HOST:invalid.invalid}/</p></body></html>" 400
+	}
+
+	# oauth2-proxy-ha は SameSite=None Cookie を発行するため、他サイトからの非ナビゲーション要求を拒否する（:14446 と整合）
+	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
+	handle @cross_logout {
+		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
 	}
 
 	handle /oauth2/* {
