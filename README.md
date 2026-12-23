@@ -26,6 +26,15 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
    別コンテナ内の loopback で待受するため Caddy から到達できません。
 4. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
 
+## staging スタック（ローカル検証）
+
+`compose.staging.yaml` はホストのブラウザから操作するローカル検証用スタックです。
+ホストへは loopback のみを公開します（`127.0.0.1:18080` が Caddy 入口、`127.0.0.1:14111` が Pocket ID）。
+
+1. `scripts/gen-staging-env.sh` で `pocket-id/pocket-id.env` と `oauth2-proxy/oauth2-proxy.env` を生成します。
+2. `mkdir -p data/pocket-id` の後、`docker compose -f compose.staging.yaml up -d` で起動します。
+3. ブラウザで `http://localhost:18080/` を開きます（`localhost` 以外の Host 名は Caddy が 400 で拒否します）。
+
 ## ライセンス
 
 [AGPL-3.0-or-later](./LICENSE)
