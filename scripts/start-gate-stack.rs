@@ -89,10 +89,6 @@ fn main() {
     if !wait_http("http://127.0.0.1:14111/.well-known/openid-configuration") {
         std::process::exit(1);
     }
-    if !wait_http("http://127.0.0.1:14181/ping") {
-        std::process::exit(1);
-    }
-    let _ = wait_http("http://127.0.0.1:18889/");
 
     // 2. :8443 と :8445 の入口Caddy
     if !retry_up(&[
@@ -119,6 +115,17 @@ fn main() {
         "-f",
         &format!("{}/trial/compose.trial.override.yaml", root),
     ]) {
+        std::process::exit(1);
+    }
+
+    // 14181 (oauth2-proxy) と 14491/__health (ゲート Caddy) は trial compose が起動する。
+    // 待機を up より前に置くと初回起動が必ず失敗するため、ここで待つ。
+    if !wait_http("http://127.0.0.1:14181/ping") {
+        eprintln!("error: oauth2-proxy が応答しません: http://127.0.0.1:14181/ping");
+        std::process::exit(1);
+    }
+    if !wait_http("http://127.0.0.1:14491/__health") {
+        eprintln!("error: ゲート Caddy が healthy になりません: http://127.0.0.1:14491/__health");
         std::process::exit(1);
     }
 
