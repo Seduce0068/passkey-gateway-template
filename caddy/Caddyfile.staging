@@ -5,7 +5,7 @@
 }
 import /etc/caddy/dsh-routes.caddy
 
-# Private test network only. Host ports are not published.
+# Reached from the host through 127.0.0.1:18080 (see compose.staging.yaml).
 :8080 {
 	route {
 		# Explicit order: reject unknown authorities before ANY proxy route.
