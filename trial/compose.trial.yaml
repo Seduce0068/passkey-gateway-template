@@ -63,8 +63,8 @@ services:
       - --scope=openid email profile offline_access
       - --redirect-url=https://${PUBLIC_HOST:?}/oauth2/callback
       - --whitelist-domain=${PUBLIC_HOST:?}
-      - --whitelist-domain=search.example.invalid
-      - --whitelist-domain=term.example.invalid
+      - --whitelist-domain=${SEARCH_HOST:?}
+      - --whitelist-domain=${TERM_HOST:?}
       - --request-logging=false
       - --auth-logging=true
     volumes:

@@ -6,9 +6,6 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-mod curl_auth;
-use curl_auth::CurlAuth;
-
 fn home() -> String { env::var("HOME").unwrap_or_default() }
 fn read_trim(path: &str) -> String { fs::read_to_string(path).map(|s| s.replace('\n', "")).unwrap_or_default() }
 fn jq_stdin(input: &str, args: &[&str]) -> String {
@@ -51,18 +48,10 @@ fn main() {
     }
     let _ = Command::new("chmod").args(["600",&env_file]).status();
 
-    let curl_auth = match CurlAuth::new(&key) {
-        Ok(auth) => auth,
-        Err(e) => { eprintln!("curl config unavailable: {}", e); std::process::exit(1); }
-    };
-    let mut zone_cmd = Command::new("curl");
-    zone_cmd.arg("-sS");
-    curl_auth.apply(&mut zone_cmd);
-    zone_cmd.arg(format!("https://api.cloudflare.com/client/v4/zones?name={}", zone));
-    let zout = zone_cmd.output();
+    let zout = Command::new("curl").args(["-sS","-H",&format!("Authorization: Bearer {}",key),&format!("https://api.cloudflare.com/client/v4/zones?name={}",zone)]).output();
     let zbody = zout.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let zid = jq_stdin(&zbody, &["-r",".result[0].id // empty"]).trim().to_string();
-    if zid.is_empty() { eprintln!("zone id unavailable"); drop(curl_auth); std::process::exit(1); }
+    if zid.is_empty() { eprintln!("zone id unavailable"); std::process::exit(1); }
 
     let meta = Command::new("mktemp").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let f = fs::File::create(&meta).unwrap();
@@ -71,21 +60,13 @@ fn main() {
     let _ = Command::new("chmod").args(["600",&meta]).status();
 
     println!("== deploy {}", worker);
-    let mut deploy_cmd = Command::new("curl");
-    deploy_cmd.args(["-sS","-X","PUT"]).arg(format!("{}/workers/scripts/{}",base,worker));
-    curl_auth.apply(&mut deploy_cmd);
-    deploy_cmd.arg("-F").arg(format!("metadata=@{};type=application/json",meta)).arg("-F").arg(format!("worker.js=@{};filename=worker.js;type=application/javascript+module",src));
-    let resp = deploy_cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let resp = Command::new("curl").args(["-sS","-X","PUT",&format!("{}/workers/scripts/{}",base,worker)]).arg("-H").arg(format!("Authorization: Bearer {}",key)).arg("-F").arg(format!("metadata=@{};type=application/json",meta)).arg("-F").arg(format!("worker.js=@{};filename=worker.js;type=application/javascript+module",src)).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let filtered = jq_stdin(&resp, &["-c","{success, errors}"]);
     if filtered.trim().is_empty() { let end = resp.len().min(300); print!("{}", &resp[..end]); } else { print!("{}", filtered); }
     let _ = fs::remove_file(&meta);
 
     println!("== custom domain");
     let jqdom = Command::new("jq").args(["-n","--arg","z",&zid,"--arg","h",domain,"--arg","s",worker,r#"{zone_id:$z, hostname:$h, service:$s, environment:"production"}"#]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    let mut domain_cmd = Command::new("curl");
-    domain_cmd.args(["-sS","-X","PUT"]).arg(format!("{}/workers/domains",base));
-    curl_auth.apply(&mut domain_cmd);
-    domain_cmd.arg("-H").arg("Content-Type: application/json").arg("--data").arg(&jqdom);
-    let dom_resp = domain_cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let dom_resp = Command::new("curl").args(["-sS","-X","PUT",&format!("{}/workers/domains",base)]).arg("-H").arg(format!("Authorization: Bearer {}",key)).arg("-H").arg("Content-Type: application/json").arg("--data").arg(&jqdom).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let _ = jq_stdin(&dom_resp, &["-c","{success, errors, hostname: .result.hostname}"]);
 }
