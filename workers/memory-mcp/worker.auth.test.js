@@ -17,6 +17,7 @@ globalThis.Response = class Response {
   constructor(body, init = {}) {
     this.body = body;
     this.status = init.status ?? 200;
+    this.ok = this.status >= 200 && this.status < 300;
     this.headers = new Headers(init.headers || {});
   }
   static json(body, init = {}) {
@@ -205,6 +206,105 @@ test("MemoryStore and RateLimiter serialize concurrent calls without lost writes
   const bad = await limiter.fetch({ url: "https://rate/check?limit=0&window=10000" });
   assert.equal(bad.status, 400);
   assert.equal((await bad.json()).allowed, false);
+});
+
+test("memory-mcp checkRate logs error and fails closed by default, with explicit RATE_LIMIT_FAIL_OPEN opt-in", async () => {
+  const origWarn = console.warn;
+  const logs = [];
+  console.warn = (msg) => logs.push(String(msg));
+
+  const throwingLimiter = {
+    idFromName: (name) => name,
+    get: () => ({
+      fetch: async () => {
+        throw new Error("DO offline");
+      },
+    }),
+  };
+  const nonOkLimiter = {
+    idFromName: (name) => name,
+    get: () => ({
+      fetch: async () => new Response("err", { status: 500 }),
+    }),
+  };
+
+  try {
+    // Default fail-closed on exception
+    const resErr = await worker.fetch(
+      request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+      { ...env, RATE_LIMITER: throwingLimiter },
+    );
+    assert.equal(resErr.status, 429);
+    assert.ok(logs.some((l) => JSON.parse(l).reason === "rate_limiter_error"));
+
+    // Default fail-closed on non-2xx
+    logs.length = 0;
+    const resNonOk = await worker.fetch(
+      request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+      { ...env, RATE_LIMITER: nonOkLimiter },
+    );
+    assert.equal(resNonOk.status, 429);
+    assert.ok(logs.some((l) => JSON.parse(l).reason === "rate_limiter_non_ok"));
+
+    // Default fail-closed on missing binding
+    logs.length = 0;
+    const resMissing = await worker.fetch(
+      request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+      { ...env, RATE_LIMITER: undefined },
+    );
+    assert.equal(resMissing.status, 429);
+    assert.ok(logs.some((l) => JSON.parse(l).reason === "rate_limiter_binding_missing"));
+
+    // Explicit RATE_LIMIT_FAIL_OPEN="true" logs and allows
+    logs.length = 0;
+    const resOpen = await worker.fetch(
+      request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+      { ...env, RATE_LIMITER: throwingLimiter, RATE_LIMIT_FAIL_OPEN: "true" },
+    );
+    assert.equal(resOpen.status, 200);
+    assert.ok(logs.some((l) => JSON.parse(l).reason === "rate_limiter_error" && JSON.parse(l).fail_open === true));
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test("memory-mcp separates unauthenticated authfail bucket from authenticated bucket when CF-Connecting-IP is absent", async () => {
+  const counts = new Map();
+  const statefulLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async (urlStr) => {
+        const limit = Number(new URL(urlStr).searchParams.get("limit") || 120);
+        const next = (counts.get(name) || 0) + 1;
+        counts.set(name, next);
+        return Response.json({ allowed: next <= limit });
+      },
+    }),
+  };
+  const testEnv = { ...env, RATE_LIMITER: statefulLimiter };
+
+  // Exhaust unauthenticated no-ip bucket (limit = 20)
+  for (let i = 0; i < 20; i++) {
+    const res = await worker.fetch(
+      request("https://example.test/mcp", { Authorization: "Bearer wrong" }),
+      testEnv,
+    );
+    assert.equal(res.status, 401);
+  }
+  const throttled = await worker.fetch(
+    request("https://example.test/mcp", { Authorization: "Bearer wrong" }),
+    testEnv,
+  );
+  assert.equal(throttled.status, 429);
+
+  // Authenticated request without CF-Connecting-IP uses separate authed:no-ip bucket and still succeeds
+  const authed = await worker.fetch(
+    request("https://example.test/mcp", { Authorization: "Bearer valid-token" }),
+    testEnv,
+  );
+  assert.equal(authed.status, 200);
+  assert.ok(counts.has("authfail:no-ip"));
+  assert.ok(counts.has("authed:no-ip"));
 });
 
 test.after(() => {

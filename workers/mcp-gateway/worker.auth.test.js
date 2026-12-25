@@ -95,6 +95,7 @@ test("default access_token TTL is 24h and refresh_token returns a sliding refres
   const refForm = new FormData();
   refForm.set("grant_type", "refresh_token");
   refForm.set("refresh_token", initial.refresh_token);
+  refForm.set("client_id", "mcp-client-1");
 
   const refRes = await worker.fetch(
     new Request("https://gw.example/token", { method: "POST", body: refForm }),
@@ -105,6 +106,7 @@ test("default access_token TTL is 24h and refresh_token returns a sliding refres
   assert.equal(refreshed.expires_in, 86400);
   assert.ok(refreshed.access_token);
   assert.ok(refreshed.refresh_token);
+  assert.notEqual(refreshed.refresh_token, initial.refresh_token);
 });
 
 test("invalid bearer token returns 401 with RFC 6750 error=invalid_token", async () => {
@@ -422,6 +424,7 @@ test("bumping TOKEN_VERSION revokes tokens, and legacy tokens without v work onl
   const refForm = new FormData();
   refForm.set("grant_type", "refresh_token");
   refForm.set("refresh_token", issued.refresh_token);
+  refForm.set("client_id", "mcp-client-1");
   const refRes = await worker.fetch(
     new Request("https://gw.example/token", { method: "POST", body: refForm }),
     envV2,
@@ -431,12 +434,14 @@ test("bumping TOKEN_VERSION revokes tokens, and legacy tokens without v work onl
 
   const legacyRt = await signTestToken(envV1.TOKEN_SECRET, {
     t: "rt",
+    jti: "legacy-rt-jti-01",
     cid: "mcp-client-1",
     exp: Date.now() + 60_000,
   });
   const legForm1 = new FormData();
   legForm1.set("grant_type", "refresh_token");
   legForm1.set("refresh_token", legacyRt);
+  legForm1.set("client_id", "mcp-client-1");
   const legOk = await worker.fetch(
     new Request("https://gw.example/token", { method: "POST", body: legForm1 }),
     envV1,
@@ -446,6 +451,7 @@ test("bumping TOKEN_VERSION revokes tokens, and legacy tokens without v work onl
   const legForm2 = new FormData();
   legForm2.set("grant_type", "refresh_token");
   legForm2.set("refresh_token", legacyRt);
+  legForm2.set("client_id", "mcp-client-1");
   const legDeny = await worker.fetch(
     new Request("https://gw.example/token", { method: "POST", body: legForm2 }),
     envV2,
@@ -1220,4 +1226,189 @@ test("/mcp and /cli/* error responses include Cache-Control: no-store", async ()
   );
   assert.equal(cliBlocked.status, 403);
   assert.equal(cliBlocked.headers.get("cache-control"), "no-store");
+});
+
+test("parseM2mJwks logs m2m_jwks_invalid_json / m2m_jwks_invalid_format separately from unconfigured", async () => {
+  const { privateKey } = await generateEs256KeyPair("vm-badjson", "gemini-task-vm");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwt = await signEs256Jwt(
+    privateKey,
+    { alg: "ES256", typ: "JWT", kid: "vm-badjson" },
+    { iss: "gemini-task-vm", sub: "gemini-task-vm", aud: "https://gw.example", iat: nowSec, exp: nowSec + 60, jti: "jti-badjson-0001" },
+  );
+
+  const makeReq = () => {
+    const f = new FormData();
+    f.set("grant_type", "client_credentials");
+    f.set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+    f.set("client_assertion", jwt);
+    return new Request("https://gw.example/token", { method: "POST", body: f });
+  };
+
+  const origWarn = console.warn;
+  const logs = [];
+  console.warn = (msg) => logs.push(String(msg));
+  try {
+    const invalidJsonEnv = makeEnv({ M2M_CLIENT_JWKS: "{not-valid-json" });
+    const res1 = await worker.fetch(makeReq(), invalidJsonEnv);
+    assert.equal(res1.status, 401);
+    const parsedLogs1 = logs.map((l) => JSON.parse(l));
+    assert.ok(parsedLogs1.some((e) => e.reason === "m2m_jwks_invalid_json"));
+    assert.ok(!parsedLogs1.some((e) => e.reason === "m2m_jwks_unconfigured"));
+
+    logs.length = 0;
+    const invalidFmtEnv = makeEnv({ M2M_CLIENT_JWKS: JSON.stringify({ notKeys: true }) });
+    const res2 = await worker.fetch(makeReq(), invalidFmtEnv);
+    assert.equal(res2.status, 401);
+    const parsedLogs2 = logs.map((l) => JSON.parse(l));
+    assert.ok(parsedLogs2.some((e) => e.reason === "m2m_jwks_invalid_format"));
+    assert.ok(!parsedLogs2.some((e) => e.reason === "m2m_jwks_unconfigured"));
+
+    logs.length = 0;
+    const unconfiguredEnv = makeEnv({ M2M_CLIENT_JWKS: "" });
+    const res3 = await worker.fetch(makeReq(), unconfiguredEnv);
+    assert.equal(res3.status, 401);
+    const parsedLogs3 = logs.map((l) => JSON.parse(l));
+    assert.ok(parsedLogs3.some((e) => e.reason === "m2m_jwks_unconfigured"));
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test("refresh_token enforces single-use jti rotation, requires client_id when cid is present, and rejects missing jti", async () => {
+  const counts = new Map();
+  const statefulLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async (urlStr) => {
+        const limit = Number(new URL(urlStr).searchParams.get("limit") || 120);
+        const next = (counts.get(name) || 0) + 1;
+        counts.set(name, next);
+        return Response.json({ allowed: next <= limit });
+      },
+    }),
+  };
+  const env = makeEnv({ RATE_LIMITER: statefulLimiter });
+  const initial = await issueTokens(env);
+
+  // Omitting client_id when payload.cid exists must fail with invalid_grant and not consume jti
+  const omitClientForm = new FormData();
+  omitClientForm.set("grant_type", "refresh_token");
+  omitClientForm.set("refresh_token", initial.refresh_token);
+  const omitRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: omitClientForm }),
+    env,
+  );
+  assert.equal(omitRes.status, 400);
+  assert.equal((await omitRes.json()).error, "invalid_grant");
+
+  // First valid refresh succeeds and rotates refresh_token
+  const firstForm = new FormData();
+  firstForm.set("grant_type", "refresh_token");
+  firstForm.set("refresh_token", initial.refresh_token);
+  firstForm.set("client_id", "mcp-client-1");
+  const firstRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: firstForm }),
+    env,
+  );
+  assert.equal(firstRes.status, 200);
+  const rotated = await firstRes.json();
+  assert.ok(rotated.refresh_token);
+  assert.notEqual(rotated.refresh_token, initial.refresh_token);
+
+  // Replaying the initial refresh_token must be rejected
+  const replayForm = new FormData();
+  replayForm.set("grant_type", "refresh_token");
+  replayForm.set("refresh_token", initial.refresh_token);
+  replayForm.set("client_id", "mcp-client-1");
+  const replayRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: replayForm }),
+    env,
+  );
+  assert.equal(replayRes.status, 400);
+  assert.equal((await replayRes.json()).error, "invalid_grant");
+
+  // Rotated refresh_token works once and then cannot be replayed
+  const secondForm = new FormData();
+  secondForm.set("grant_type", "refresh_token");
+  secondForm.set("refresh_token", rotated.refresh_token);
+  secondForm.set("client_id", "mcp-client-1");
+  const secondRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: secondForm }),
+    env,
+  );
+  assert.equal(secondRes.status, 200);
+
+  const secondReplayForm = new FormData();
+  secondReplayForm.set("grant_type", "refresh_token");
+  secondReplayForm.set("refresh_token", rotated.refresh_token);
+  secondReplayForm.set("client_id", "mcp-client-1");
+  const secondReplayRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: secondReplayForm }),
+    env,
+  );
+  assert.equal(secondReplayRes.status, 400);
+
+  // Token without jti is rejected
+  const noJtiRt = await signTestToken(env.TOKEN_SECRET, {
+    t: "rt",
+    v: "1",
+    cid: "mcp-client-1",
+    exp: Date.now() + 60_000,
+  });
+  const noJtiForm = new FormData();
+  noJtiForm.set("grant_type", "refresh_token");
+  noJtiForm.set("refresh_token", noJtiRt);
+  noJtiForm.set("client_id", "mcp-client-1");
+  const noJtiRes = await worker.fetch(
+    new Request("https://gw.example/token", { method: "POST", body: noJtiForm }),
+    env,
+  );
+  assert.equal(noJtiRes.status, 400);
+  assert.equal((await noJtiRes.json()).error, "invalid_grant");
+});
+
+test("refresh_token rate limit and jti consumption fail closed on RATE_LIMITER failure", async () => {
+  const baseEnv = makeEnv();
+  const initial = await issueTokens(baseEnv);
+
+  const makeRefreshReq = () => {
+    const f = new FormData();
+    f.set("grant_type", "refresh_token");
+    f.set("refresh_token", initial.refresh_token);
+    f.set("client_id", "mcp-client-1");
+    return new Request("https://gw.example/token", { method: "POST", body: f });
+  };
+
+  // refresh:<ip> rate limiter failure -> 429 fail-closed
+  const throwingRefreshLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async () => {
+        if (String(name).startsWith("refresh:")) throw new Error("DO unavailable");
+        return Response.json({ allowed: true });
+      },
+    }),
+  };
+  const resRefreshErr = await worker.fetch(makeRefreshReq(), makeEnv({ RATE_LIMITER: throwingRefreshLimiter }));
+  assert.equal(resRefreshErr.status, 429);
+  assert.equal((await resRefreshErr.json()).error, "temporarily_unavailable");
+
+  // rt:<jti> rate limiter failure -> 400 invalid_grant fail-closed
+  const throwingRtLimiter = {
+    idFromName: (name) => name,
+    get: (name) => ({
+      fetch: async () => {
+        if (String(name).startsWith("rt:")) return new Response("error", { status: 500 });
+        return Response.json({ allowed: true });
+      },
+    }),
+  };
+  const resRtErr = await worker.fetch(makeRefreshReq(), makeEnv({ RATE_LIMITER: throwingRtLimiter }));
+  assert.equal(resRtErr.status, 400);
+  assert.equal((await resRtErr.json()).error, "invalid_grant");
+
+  // Missing RATE_LIMITER binding -> 429 fail-closed
+  const resMissing = await worker.fetch(makeRefreshReq(), makeEnv({ RATE_LIMITER: undefined }));
+  assert.equal(resMissing.status, 429);
 });

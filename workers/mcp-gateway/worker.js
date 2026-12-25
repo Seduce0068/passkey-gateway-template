@@ -144,25 +144,32 @@ async function verifyToken(secret, token, expectedVersion) {
 
 function parseM2mJwks(env) {
   const raw = String(env?.M2M_CLIENT_JWKS || "").trim();
-  if (!raw) return null;
+  if (!raw) return { status: "unconfigured", keys: [] };
+  let parsed;
   try {
-    const parsed = JSON.parse(raw);
-    const keys = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.keys) ? parsed.keys : [];
-    return keys.filter(
-      (k) =>
-        k &&
-        k.kty === "EC" &&
-        k.crv === "P-256" &&
-        typeof k.x === "string" &&
-        typeof k.y === "string" &&
-        typeof k.kid === "string" &&
-        k.kid.trim().length > 0 &&
-        typeof k.sub === "string" &&
-        k.sub.trim().length > 0,
-    );
+    parsed = JSON.parse(raw);
   } catch {
-    return [];
+    logReject("m2m_jwks_invalid_json");
+    return { status: "invalid_json", keys: [] };
   }
+  const rawKeys = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.keys) ? parsed.keys : null;
+  if (!rawKeys) {
+    logReject("m2m_jwks_invalid_format");
+    return { status: "invalid_format", keys: [] };
+  }
+  const keys = rawKeys.filter(
+    (k) =>
+      k &&
+      k.kty === "EC" &&
+      k.crv === "P-256" &&
+      typeof k.x === "string" &&
+      typeof k.y === "string" &&
+      typeof k.kid === "string" &&
+      k.kid.trim().length > 0 &&
+      typeof k.sub === "string" &&
+      k.sub.trim().length > 0,
+  );
+  return { status: "ok", keys };
 }
 
 function m2mAccessTokenTtlSecs(env) {
@@ -172,8 +179,13 @@ function m2mAccessTokenTtlSecs(env) {
 }
 
 async function verifyPrivateKeyJwt(assertion, origin, env, expectedClientId = null) {
-  const keys = parseM2mJwks(env);
-  if (!keys || keys.length === 0) {
+  const jwks = parseM2mJwks(env);
+  if (jwks.status !== "ok") {
+    if (jwks.status === "unconfigured") logReject("m2m_jwks_unconfigured");
+    return null;
+  }
+  const keys = jwks.keys;
+  if (keys.length === 0) {
     logReject("m2m_jwks_unconfigured");
     return null;
   }
@@ -334,7 +346,7 @@ function escapeHtml(s) {
 }
 
 function authServerMetadata(origin, env) {
-  const hasM2m = Boolean(parseM2mJwks(env)?.length);
+  const hasM2m = parseM2mJwks(env).keys.length > 0;
   return {
     issuer: origin,
     authorization_endpoint: `${origin}/authorize`,
@@ -477,6 +489,8 @@ const TOKEN_NO_STORE_HEADERS = { "Cache-Control": "no-store", Pragma: "no-cache"
 const DEFAULT_MAX_REFRESH_AGE_DAYS = 90;
 const AUTH_RATE_LIMIT = 10;
 const AUTH_RATE_WINDOW_MS = 5 * 60_000;
+const REFRESH_RATE_LIMIT = 30;
+const REFRESH_RATE_WINDOW_MS = 60_000;
 const M2M_RATE_LIMIT = 30;
 const M2M_RATE_WINDOW_MS = 60_000;
 const M2M_JTI_WINDOW_MS = 180_000; // >= 120s max lifetime + 30s iat skew
@@ -793,6 +807,7 @@ export default {
             refresh_token: await signToken(secret, {
               t: "rt",
               v: tokVer,
+              jti: crypto.randomUUID(),
               cid: payload.cid,
               exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
               abs_exp: absExp,
@@ -804,15 +819,33 @@ export default {
         );
       }
       if (grant === "refresh_token") {
+        if (!(await checkRate(env, `refresh:${ip}`, { limit: REFRESH_RATE_LIMIT, windowMs: REFRESH_RATE_WINDOW_MS, failClosed: true }))) {
+          logReject("refresh_rate_limited");
+          return json({ error: "temporarily_unavailable" }, 429, TOKEN_NO_STORE_HEADERS);
+        }
         const payload = await verifyToken(secret, form.get("refresh_token"), tokVer);
         if (payload?.t !== "rt") return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (typeof payload.jti !== "string" || payload.jti.trim().length < 8) {
+          logReject("refresh_missing_jti");
+          return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        }
         const clientId = form.get("client_id");
-        if (payload.cid && clientId !== null && payload.cid !== clientId) return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        if (payload.cid) {
+          if (typeof clientId !== "string" || payload.cid !== clientId) {
+            logReject("refresh_client_id_mismatch");
+            return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+          }
+        }
         const now = Date.now();
         const ttlSecs = accessTokenTtlSecs(env);
         const absExp = typeof payload.abs_exp === "number" ? payload.abs_exp : now + maxRefreshAgeMs(env);
         if (now > absExp) {
           logReject("refresh_abs_exp_exceeded");
+          return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
+        }
+        const rtReplayWindowMs = Math.max(60_000, Math.min(REFRESH_TOKEN_TTL_MS + 60_000, Math.ceil(payload.exp - now) + 60_000));
+        if (!(await checkRate(env, `rt:${payload.jti}`, { limit: 1, windowMs: rtReplayWindowMs, failClosed: true }))) {
+          logReject("refresh_token_replayed");
           return json({ error: "invalid_grant" }, 400, TOKEN_NO_STORE_HEADERS);
         }
         return json(
@@ -823,6 +856,7 @@ export default {
             refresh_token: await signToken(secret, {
               t: "rt",
               v: tokVer,
+              jti: crypto.randomUUID(),
               cid: payload.cid,
               exp: Math.min(now + REFRESH_TOKEN_TTL_MS, absExp),
               abs_exp: absExp,
@@ -947,7 +981,7 @@ export default {
     }
 
     if (url.pathname.startsWith("/cli/")) {
-      const hasM2m = Boolean(parseM2mJwks(env)?.length);
+      const hasM2m = parseM2mJwks(env).keys.length > 0;
       if (!env.CLI_TOKEN && !hasM2m) return new Response("not found", { status: 404 });
       const auth = request.headers.get("Authorization") || "";
       const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
