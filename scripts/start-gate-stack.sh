@@ -54,9 +54,7 @@ retry_up -p dsh-passkey-trial \
 	-f "$root/trial/compose.trial.yaml" \
 	-f "$root/trial/compose.trial.override.yaml"
 wait_http "http://127.0.0.1:14181/ping"
-# 18889/ は Host 不一致で常に 400（Caddyfile.gate の @wrong_host）なので待機に使えない。
-# 14491/__health はゲート Caddy の loopback 監視用エンドポイントで、compose の healthcheck と同一。
-wait_http "http://127.0.0.1:14491/__health" || true
+wait_http "http://127.0.0.1:18889/" || true
 
 # 4. Caddyfile だけを変更した場合は、コンテナを作り直さずに reload で反映する。
 #    作り直すと数秒間 14443/14445/14446 が接続拒否になり、Cloudflare 502 になる。

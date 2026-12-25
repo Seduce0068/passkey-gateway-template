@@ -224,7 +224,7 @@
 
 		# DSH Headless ジョブ進捗・Lease ライブビューア（PWA 静的シェル資産のみ認証バイパス）
 		# Android WebAPK 生成・コールド起動・SW 更新は Cookie なしで取得するため @publicPwa と同じ方針にする。
-		# /jobs, /jobs/, /jobs/api は引き続き forward_auth 必須。
+		# /jobs, /jobs/, /jobs/api, /jobs/ci は引き続き forward_auth 必須。
 		@jobs_public_pwa path /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
 		handle @jobs_public_pwa {
 			route {
@@ -239,7 +239,7 @@
 		}
 
 		# DSH Headless ジョブ進捗・Lease ライブビューア（Passkey 認証必須・読み取り専用）
-		@jobs_ui path /jobs /jobs/ /jobs/api
+		@jobs_ui path /jobs /jobs/ /jobs/api /jobs/ci
 		handle @jobs_ui {
 			route {
 				request_header -X-Auth-Request-User
@@ -253,7 +253,7 @@
 					copy_headers X-Auth-Request-Email X-Auth-Request-User
 					@unauthorized status 401
 					handle_response @unauthorized {
-						@jobs_non_doc path /jobs/api
+						@jobs_non_doc path /jobs/api /jobs/ci
 						handle @jobs_non_doc {
 							respond `{"error":"unauthorized"}` 401
 						}
@@ -381,10 +381,10 @@
 			Strict-Transport-Security "max-age=15552000; includeSubDomains"
 			-Via
 		}
-		@wrong_host not host search.example.invalid
+		@wrong_host not host {$SEARCH_HOST:search.invalid}
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
-			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://search.example.invalid/>https://search.example.invalid/</a> です。</p></body></html>" 400
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$SEARCH_HOST:search.invalid}/>https://{$SEARCH_HOST:search.invalid}/</a> です。</p></body></html>" 400
 		}
 		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("/../") || {http.request.uri.path}.endsWith("/..") || {http.request.uri.path}.endsWith("/.") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("%00") || {http.request.uri.path}.contains("\\")
 		handle @odd_uri {
@@ -467,10 +467,10 @@
 			Strict-Transport-Security "max-age=15552000; includeSubDomains"
 			-Via
 		}
-		@wrong_host not host term.example.invalid
+		@wrong_host not host {$TERM_HOST:term.invalid}
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
-			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://term.example.invalid/>https://term.example.invalid/</a> です。</p></body></html>" 400
+			respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$TERM_HOST:term.invalid}/>https://{$TERM_HOST:term.invalid}/</a> です。</p></body></html>" 400
 		}
 		@odd_uri expression {http.request.uri.path}.contains("//") || {http.request.uri.path}.contains("/./") || {http.request.uri.path}.contains("/../") || {http.request.uri.path}.endsWith("/..") || {http.request.uri.path}.endsWith("/.") || {http.request.uri.path}.contains("%2f") || {http.request.uri.path}.contains("%2F") || {http.request.uri.path}.contains("%2e") || {http.request.uri.path}.contains("%2E") || {http.request.uri.path}.contains("%5c") || {http.request.uri.path}.contains("%5C") || {http.request.uri.path}.contains("%00") || {http.request.uri.path}.contains("\\")
 		handle @odd_uri {
