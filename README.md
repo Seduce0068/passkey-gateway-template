@@ -21,10 +21,17 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 2. `site.env.example` を `site.env` へ複製し、自身のドメイン（`example.invalid` 箇所）を設定します。
    その後 `trial/.env` と `register/.env` へのシンボリックリンクを作成し、
    `PC_BRIDGE_TOKEN_FILE` を含む生成済み秘密ファイルは 0600 で配置してください。
-3. 起動は `scripts/start-gate-stack.sh` が公式手順です（`trial/compose.trial.yaml` と
+3. `trial/` で必須のローカルファイル（git 未追跡）を各 `.example` テンプレートから作成します。
+   - `trial/caddy/dsh-token.txt`（`trial/caddy/dsh-token.txt.example` から複製、0600 で実トークンを設定）
+   - `trial/caddy/caddy.env`（`trial/caddy/caddy.env.example` から複製、0600 で必要な環境変数を設定）
+   - `trial/oauth2-proxy/allowed-users.staging.local.txt`
+     （`trial/oauth2-proxy/allowed-users.staging.local.txt.example` から複製し許可メールアドレスを記載）
+   - `trial/oauth2-proxy/allowed-users-code.txt`
+     （`trial/oauth2-proxy/allowed-users-code.txt.example` から複製し許可メールアドレスを記載）
+4. 起動は `scripts/start-gate-stack.sh` が公式手順です（`trial/compose.trial.yaml` と
    `trial/compose.trial.override.yaml` の両方を適用します）。基本 compose だけでは各サービスが
    別コンテナ内の loopback で待受するため Caddy から到達できません。
-4. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
+5. 各 Worker のシークレット・Cloudflare Tunnel ID は環境変数または Wrangler Secrets 経由で注入してください。
 
 ## staging スタック（ローカル検証）
 
@@ -34,6 +41,25 @@ Cloudflare Tunnel + Pocket ID + oauth2-proxy + Caddy によるパスキー認証
 1. `scripts/gen-staging-env.sh` で `pocket-id/pocket-id.env` と `oauth2-proxy/oauth2-proxy.env` を生成します。
 2. `mkdir -p data/pocket-id` の後、`docker compose -f compose.staging.yaml up -d` で起動します。
 3. ブラウザで `http://localhost:18080/` を開きます（`localhost` 以外の Host 名は Caddy が 400 で拒否します）。
+
+## 検証
+
+本テンプレートに含まれる検証スクリプトで、秘密生成ヘルパー・起動済みゲート・Worker 認証を確認できます。
+
+```bash
+# 秘密生成ヘルパーの回帰テスト（rust-script scripts/test_staging_env.rs も利用可）
+python3 scripts/test_staging_env.py
+
+# 起動済みゲートの疎通・リダイレクト・ヘッダ回帰検証（rust-script scripts/verify-gate.rs も利用可）
+bash scripts/verify-gate.sh
+
+# Cloudflare Workers 認証回帰テスト
+node --test \
+  workers/memory-mcp/worker.auth.test.js \
+  workers/muse-relay/worker.auth.test.js \
+  workers/mcp-gateway/worker.auth.test.js \
+  workers/mcp-gateway/worker.env-parse.test.js
+```
 
 ## ライセンス
 
