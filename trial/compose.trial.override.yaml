@@ -1,4 +1,9 @@
 # 試験用オーバーライド。ゲートはホストネットワークで loopback のみ待受。
+# 初回起動前に以下のローカルファイル（git 未追跡）を各 .example から作成してください:
+#   - ./caddy/dsh-token.txt (from ./caddy/dsh-token.txt.example, chmod 0600)
+#   - ./caddy/caddy.env (from ./caddy/caddy.env.example, chmod 0600)
+#   - ./oauth2-proxy/allowed-users.staging.local.txt (from ./oauth2-proxy/allowed-users.staging.local.txt.example)
+#   - ./oauth2-proxy/allowed-users-code.txt (from ./oauth2-proxy/allowed-users-code.txt.example)
 services:
   caddy:
     network_mode: host
