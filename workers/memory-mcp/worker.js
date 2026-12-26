@@ -1,6 +1,19 @@
 // memory-mcp: 標準 memory MCP（9 ツール）を Durable Object で提供する。
 // 認証: Authorization: Bearer <MEMORY_TOKEN>
+// env:
+//   MEMORY_TOKEN          Bearer 認証トークン
+//   MEMORY                MemoryStore Durable Object バインディング
+//   RATE_LIMITER          RateLimiter Durable Object バインディング
+//   RATE_LIMIT_FAIL_OPEN  (任意) "true" の場合のみ RateLimiter 障害時に fail-open（既定は fail-closed）
 const TOKEN_HEADER = "Authorization";
+const AUTH_FAIL_RATE_LIMIT = 20;
+const AUTH_FAIL_RATE_WINDOW_MS = 60_000;
+const AUTHED_RATE_LIMIT = 120;
+const AUTHED_RATE_WINDOW_MS = 10_000;
+
+function logReject(reason, detail = {}) {
+  console.warn(JSON.stringify({ event: "memory_mcp_reject", reason, ...detail }));
+}
 
 const encoder = new TextEncoder();
 
@@ -328,13 +341,32 @@ export class RateLimiter {
   }
 }
 
-async function checkRate(env, ip) {
+function isRateLimitFailOpen(env) {
+  return String(env?.RATE_LIMIT_FAIL_OPEN || "").trim().toLowerCase() === "true";
+}
+
+async function checkRate(env, key, { limit = AUTHED_RATE_LIMIT, windowMs = AUTHED_RATE_WINDOW_MS } = {}) {
+  const failOpen = isRateLimitFailOpen(env);
+  const keyPrefix = String(key || "").split(":")[0] || "unknown";
+  if (!env?.RATE_LIMITER) {
+    logReject("rate_limiter_binding_missing", { key_prefix: keyPrefix, fail_open: failOpen });
+    return failOpen;
+  }
   try {
-    const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(ip));
-    const res = await stub.fetch("https://rate/check?limit=120&window=10000");
-    return (await res.json()).allowed;
-  } catch {
-    return true;
+    const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(key));
+    const res = await stub.fetch(`https://rate/check?limit=${limit}&window=${windowMs}`);
+    if (!res.ok) {
+      logReject("rate_limiter_non_ok", { status: res.status, key_prefix: keyPrefix, fail_open: failOpen });
+      return failOpen;
+    }
+    return Boolean((await res.json()).allowed);
+  } catch (err) {
+    logReject("rate_limiter_error", {
+      key_prefix: keyPrefix,
+      fail_open: failOpen,
+      message: String(err?.message || err),
+    });
+    return failOpen;
   }
 }
 
@@ -392,20 +424,32 @@ export default {
     if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
     if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
 
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    if (!(await checkRate(env, ip))) {
-      return new Response(JSON.stringify({ error: "too many requests" }), {
-        status: 429,
-        headers: { "Content-Type": "application/json", "Retry-After": "10", "Cache-Control": "no-store" },
-      });
-    }
-
+    const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
     const auth = request.headers.get(TOKEN_HEADER) || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!env.MEMORY_TOKEN || !(await timingSafeEqualStr(token, env.MEMORY_TOKEN))) {
+    const authenticated = Boolean(env.MEMORY_TOKEN && (await timingSafeEqualStr(token, env.MEMORY_TOKEN)));
+
+    if (!authenticated) {
+      const failKey = cfIp ? `authfail:ip:${cfIp}` : "authfail:no-ip";
+      if (!(await checkRate(env, failKey, { limit: AUTH_FAIL_RATE_LIMIT, windowMs: AUTH_FAIL_RATE_WINDOW_MS }))) {
+        logReject("auth_fail_rate_limited", { has_ip: Boolean(cfIp) });
+        return new Response(JSON.stringify({ error: "too many requests" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "60", "Cache-Control": "no-store" },
+        });
+      }
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
         headers: { "Content-Type": "application/json", "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
+      });
+    }
+
+    const authedKey = cfIp ? `authed:ip:${cfIp}` : "authed:no-ip";
+    if (!(await checkRate(env, authedKey, { limit: AUTHED_RATE_LIMIT, windowMs: AUTHED_RATE_WINDOW_MS }))) {
+      logReject("authed_rate_limited", { has_ip: Boolean(cfIp) });
+      return new Response(JSON.stringify({ error: "too many requests" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "10", "Cache-Control": "no-store" },
       });
     }
 
