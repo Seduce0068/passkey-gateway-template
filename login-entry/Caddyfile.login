@@ -90,13 +90,24 @@
 	
 
 	# 他サイトの <img> 等から強制ログアウトされないよう cross-site を拒否。
-	# ただし PWA のコールド起動はシェル資産を cross-site で取りに来るため、
-	# 公開/static な資産だけは例外にする（API・会話データは通さない）。
+	# PWA のコールド起動は GET/HEAD のシェル資産だけを cross-site 例外にする。
+	# cross-site の非安全メソッドは navigate/document でも拒否する（CSRF 対策）。
+	@cross_site_unsafe_method expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.method} != "GET" && {http.request.method} != "HEAD"
+	handle @cross_site_unsafe_method {
+		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
+	}
 	@cross_logout {
-		expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
+		expression {http.request.header.Sec-Fetch-Site} == "cross-site" && (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"))
 		not path /favicon.ico /favicon.svg /sw.js /manifest.webmanifest /dsh-mobile-maxxing.webmanifest /icon-192.png /icon-512.png /icon-maskable-512.png /apple-touch-icon.png /pwa/icon-192.png /pwa/icon-512.png /pwa/apple-touch-icon.png /jobs /jobs/ /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png /icon.svg
 	}
 	handle @cross_logout {
+		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
+	}
+
+	# 非安全メソッドと WebSocket の Upgrade GET は Origin が付く場合、
+	# リクエスト Host と一致する https://<host> のみ許可し、他サイト Origin を拒否する。
+	@bad_origin expression (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.method} == "GET" && {http.request.header.Upgrade} != "")) && {http.request.header.Origin} != "" && {http.request.header.Origin} != ("https://" + {http.request.host})
+	handle @bad_origin {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
 	}
 
@@ -201,9 +212,15 @@
 
 	
 
-	# 他サイトからの強制ログアウトを拒否（navigate モードの遷移は許可し :14445 と整合）
-	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
+	# 他サイトからの強制ログアウトや CSRF を拒否（navigate/document でも非安全メソッドは 403、:14445 と整合）
+	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"))
 	handle @cross_logout {
+		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
+	}
+	# 非安全メソッドと WebSocket の Upgrade GET は Origin が付く場合、
+	# リクエスト Host と一致する https://<host> のみ許可し、他サイト Origin を拒否する。
+	@bad_origin expression (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.method} == "GET" && {http.request.header.Upgrade} != "")) && {http.request.header.Origin} != "" && {http.request.header.Origin} != ("https://" + {http.request.host})
+	handle @bad_origin {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
 	}
 	handle /logged-out {
@@ -295,9 +312,15 @@
 		respond "<!doctype html><html lang=ja><head><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1><title>このURLでは開けません / Invalid host</title></head><body><h1>このURLでは開けません</h1><p>正しいURLは <a href=https://{$HA_HOST:invalid.invalid}/>https://{$HA_HOST:invalid.invalid}/</a> です。</p><p lang=en>Invalid host. Please open https://{$HA_HOST:invalid.invalid}/</p></body></html>" 400
 	}
 
-	# oauth2-proxy-ha は SameSite=None Cookie を発行するため、他サイトからの非ナビゲーション要求を拒否する（:14446 と整合）
-	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"
+	# 他サイトからの強制ログアウトや CSRF を拒否（navigate/document でも非安全メソッドは 403、:14446 と整合）
+	@cross_logout expression {http.request.header.Sec-Fetch-Site} == "cross-site" && (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.header.Sec-Fetch-Dest} != "document" && {http.request.header.Sec-Fetch-Mode} != "navigate"))
 	handle @cross_logout {
+		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
+	}
+	# 非安全メソッドと WebSocket の Upgrade GET は Origin が付く場合、
+	# リクエスト Host と一致する https://<host> のみ許可し、他サイト Origin を拒否する。
+	@bad_origin expression (({http.request.method} != "GET" && {http.request.method} != "HEAD") || ({http.request.method} == "GET" && {http.request.header.Upgrade} != "")) && {http.request.header.Origin} != "" && {http.request.header.Origin} != ("https://" + {http.request.host})
+	handle @bad_origin {
 		respond "クロスサイトからの操作は許可されていません。 / Cross-site request rejected." 403
 	}
 
