@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio, exit};
+use std::process::{exit, Command, Stdio};
 
 fn main() {
     let root = script_dir()
@@ -27,6 +27,10 @@ fn main() {
         .get("CODE_HOST")
         .cloned()
         .unwrap_or_else(|| "code.example.invalid".to_string());
+    let ha = site
+        .get("HA_HOST")
+        .cloned()
+        .unwrap_or_else(|| "ha.example.invalid".to_string());
     let mut fail = false;
 
     println!("== ホスト検査（4 入口）");
@@ -43,11 +47,17 @@ fn main() {
     }
 
     println!("== 認証リダイレクト");
-    let location = curl_location(&["-H", &format!("Host: {public}")], "http://127.0.0.1:14445/");
+    let location = curl_location(
+        &["-H", &format!("Host: {public}")],
+        "http://127.0.0.1:14445/",
+    );
     if location.contains("/oauth2/sign_in") {
         ok("未認証 → sign_in");
     } else {
-        ng(&format!("未認証 → {}", display_or_none(&location)), &mut fail);
+        ng(
+            &format!("未認証 → {}", display_or_none(&location)),
+            &mut fail,
+        );
     }
     let location = curl_location(
         &["-H", &format!("Host: {public}")],
@@ -57,7 +67,10 @@ fn main() {
     if location.contains(&expected) {
         ok("ディープリンク保持");
     } else {
-        ng(&format!("ディープリンク先={}", display_or_none(&location)), &mut fail);
+        ng(
+            &format!("ディープリンク先={}", display_or_none(&location)),
+            &mut fail,
+        );
     }
 
     println!("== 未認証許可パス");
@@ -162,7 +175,65 @@ fn main() {
     if location.contains(&expected) {
         ok("code ペアリングパス保持");
     } else {
-        ng(&format!("code パス先={}", display_or_none(&location)), &mut fail);
+        ng(
+            &format!("code パス先={}", display_or_none(&location)),
+            &mut fail,
+        );
+    }
+
+    println!("== CSRF クロスサイト POST");
+    for (port, host) in [
+        ("14445", public.as_str()),
+        ("14446", code.as_str()),
+        ("14447", ha.as_str()),
+    ] {
+        let response = curl_code(
+            &[
+                "-H",
+                &format!("Host: {host}"),
+                "-H",
+                "Sec-Fetch-Site: cross-site",
+                "-H",
+                "Sec-Fetch-Dest: document",
+                "-H",
+                "Sec-Fetch-Mode: navigate",
+                "-X",
+                "POST",
+                "-d",
+                "csrf=1",
+            ],
+            &format!("http://127.0.0.1:{port}/"),
+        );
+        if response == "403" {
+            ok(&format!(":{port} cross-site navigate POST=403"));
+        } else {
+            ng(
+                &format!(":{port} cross-site navigate POST={response}"),
+                &mut fail,
+            );
+        }
+
+        let response = curl_code(
+            &[
+                "-H",
+                &format!("Host: {host}"),
+                "-H",
+                "Origin: https://attacker.invalid",
+                "-X",
+                "POST",
+                "-d",
+                "csrf=1",
+            ],
+            &format!("http://127.0.0.1:{port}/"),
+        );
+        if response == "403" {
+            ok(&format!(":{port} 外部 Origin の POST=403"));
+        } else {
+            ng(
+                &format!(":{port} 外部 Origin の POST={response}"),
+                &mut fail,
+            );
+        }
     }
 
     println!("== セキュリティヘッダ");
@@ -215,7 +286,11 @@ fn ng(message: &str, fail: &mut bool) {
 }
 
 fn display_or_none(value: &str) -> &str {
-    if value.is_empty() { "none" } else { value }
+    if value.is_empty() {
+        "none"
+    } else {
+        value
+    }
 }
 
 fn script_dir() -> PathBuf {

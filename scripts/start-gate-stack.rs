@@ -46,7 +46,10 @@ fn wait_docker() -> bool {
 
 fn wait_http(url: &str) -> bool {
     for _ in 0..60 {
-        if run_ok("curl", &["-q", "--noproxy", "*", "-fsS", "--max-time", "2", url]) {
+        if run_ok(
+            "curl",
+            &["-q", "--noproxy", "*", "-fsS", "--max-time", "2", url],
+        ) {
             return true;
         }
         thread::sleep(Duration::from_secs(2));
@@ -124,7 +127,7 @@ fn main() {
 
     // 4. Caddyfile だけを変更した場合は、コンテナを作り直さずに reload で反映する。
     //    作り直すと数秒間 14443/14445/14446 が接続拒否になり、Cloudflare 502 になる。
-    let reload = Command::new(format!("{}/scripts/gate-reload.sh", root))
+    let reload = Command::new(format!("{}/scripts/gate-reload.rs", root))
         .arg("--all")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -151,7 +154,19 @@ fn main() {
 fn print_curl_code(label: &str, url: &str) {
     let format = format!("{}{{http_code}}\\n", label);
     let out = Command::new("curl")
-        .args(["-q", "--noproxy", "*", "-s", "-o", "/dev/null", "-w", &format, "--max-time", "5", url])
+        .args([
+            "-q",
+            "--noproxy",
+            "*",
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            &format,
+            "--max-time",
+            "5",
+            url,
+        ])
         .output();
     if let Ok(out) = out {
         print!("{}", String::from_utf8_lossy(&out.stdout));

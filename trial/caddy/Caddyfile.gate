@@ -45,6 +45,9 @@
 			Strict-Transport-Security "max-age=15552000; includeSubDomains"
 			-Via
 		}
+		# PWA cold launch の安全な GET/HEAD だけ Sec-Fetch-Site を正規化する。
+		# POST 等の状態変更リクエストは元のヘッダを渡し、DSH の CSRF 判定を維持する。
+		@safe_fetch_site expression ({http.request.method} == "GET" || {http.request.method} == "HEAD") && {http.request.header.Upgrade} == ""
 		@wrong_host not host {$PUBLIC_HOST:invalid.invalid}
 		handle @wrong_host {
 			header Content-Type "text/html; charset=utf-8"
@@ -64,16 +67,18 @@
 		# 実在する資産のみ許可（404 になるパスは入れない）
 		@publicPwa path_regexp pwa ^/(sw\.js|manifest\.webmanifest|dsh-mobile-maxxing\.webmanifest|icon-192\.png|icon-512\.png|icon-maskable-512\.png|apple-touch-icon\.png|favicon\.ico|favicon\.svg|pwa/icon-192\.png|pwa/icon-512\.png|pwa/apple-touch-icon\.png)$
 		handle @publicPwa {
-			request_header -X-Auth-Request-User
-			request_header -X-Auth-Request-Email
-			reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
-				import upstream_retry
-				header_up Host {hostport}
-				header_up X-Forwarded-Proto https
-				header_up Sec-Fetch-Site same-origin
-				@dsh_auth_required status 401
-				handle_response @dsh_auth_required {
-					respond "{$DSH_AUTH_GUIDE:DSH が起動準備中です。数秒おいて / を開き直してください。 / Starting up, retry / in a few seconds.}" 401
+			route {
+				request_header -X-Auth-Request-User
+				request_header -X-Auth-Request-Email
+				request_header @safe_fetch_site Sec-Fetch-Site same-origin
+				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
+					import upstream_retry
+					header_up Host {hostport}
+					header_up X-Forwarded-Proto https
+					@dsh_auth_required status 401
+					handle_response @dsh_auth_required {
+						respond "{$DSH_AUTH_GUIDE:DSH が起動準備中です。数秒おいて / を開き直してください。 / Starting up, retry / in a few seconds.}" 401
+					}
 				}
 			}
 		}
@@ -113,15 +118,14 @@
 				# 2026-12-03: ここでトークンを再注入すると DSH が必ず 303 を返し、
 				# / → /gate-done → / … の無限リダイレクトになる（実測）。
 				# トークンは入口「/」でのみ注入し、ここは Cookie で通す。
+				# PWA コールド起動の GET/HEAD は Sec-Fetch-Site を正規化し、
+				# POST 等は上流の isTrustedRequest に元の値で判定させる。
+				# Cookie の SameSite は上流の Lax/Strict を維持し、None へ降格しない。
+				request_header @safe_fetch_site Sec-Fetch-Site same-origin
 				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
 					import upstream_retry
 					header_up Host {hostport}
 					header_up X-Forwarded-Proto https
-					# DSH の isTrustedRequest は cross-site を 403 で拒否する。
-					# PWA 起動の cross-site を同一オリジンとして正規化して渡す。
-					header_up Sec-Fetch-Site same-origin
-					header_down Set-Cookie "SameSite=Lax" "SameSite=None; Secure"
-					header_down Set-Cookie "SameSite=Strict" "SameSite=None; Secure"
 					header_up X-DSH-Gate-Endpoint gate-done
 				}
 			}
@@ -154,18 +158,16 @@
 				}
 				rewrite @needs_token_with_query /?{http.request.uri.query}&token={file./etc/caddy/dsh-token.txt}
 				rewrite @needs_token ?token={file./etc/caddy/dsh-token.txt}
+				# PWA cold launch の GET/HEAD は Sec-Fetch-Site を正規化し、
+				# POST 等は上流の isTrustedRequest に元の値で判定させる。
+				# Cookie の SameSite は上流の Lax/Strict を維持し、None へ降格しない。
+				request_header @safe_fetch_site Sec-Fetch-Site same-origin
 				reverse_proxy {$DSH_AGENT_UPSTREAM:127.0.0.1:3081} {
 					import upstream_retry
 					header_up Host {hostport}
 					header_up X-Forwarded-Proto https
-					# PWA cold launch は cross-site ナビゲーションになるため
-					# DSH セッション Cookie も SameSite=None; Secure で送らせる。
-					header_down Set-Cookie "SameSite=Lax" "SameSite=None; Secure"
-					header_down Set-Cookie "SameSite=Strict" "SameSite=None; Secure"
-					header_up Sec-Fetch-Site same-origin
 					# 2026-12-03: DSH の 303 はそのまま通す。handle_response で
-					# copy_response_headers すると header_down（SameSite 変換）を
-					# 迂回し、Strict Cookie のまま PWA に保存されて認証が続かない。
+					# copy_response_headers すると Set-Cookie を失うことがある。
 					# DSH の Location は "./"（= /）なので、/ に戻れば Cookie で 200。
 				}
 			}
@@ -223,28 +225,45 @@
 		}
 
 		# DSH Headless ジョブ進捗・Lease ライブビューア（PWA 静的シェル資産のみ認証バイパス）
-		# Android WebAPK 生成・コールド起動・SW 更新は Cookie なしで取得するため @publicPwa と同じ方針にする。
+		# Android WebAPK 生成・コールド起動・SW 更新は Cookie なしで取得するため、
+		# pc-bridge-mcp へは一切プロキシせず（トークン注入ゼロ）、コンテナ内静的ファイルから直接配信する。
 		# /jobs, /jobs/, /jobs/api, /jobs/ci は引き続き forward_auth 必須。
 		@jobs_public_pwa path /jobs/manifest.webmanifest /jobs/sw.js /jobs/icon-192.png /jobs/icon-512.png
 		handle @jobs_public_pwa {
 			route {
-				request_header -X-Auth-Request-User
-				request_header -X-Auth-Request-Email
-				request_header -X-Bridge-Token
-				reverse_proxy {$PC_BRIDGE_UPSTREAM:127.0.0.1:8088} {
-					import upstream_retry
-					header_up X-Bridge-Token {file./etc/caddy/pc-bridge-token.txt}
+				@jobs_pwa_bad_method not method GET HEAD
+				handle @jobs_pwa_bad_method {
+					header Allow "GET, HEAD"
+					respond `{"error":"method not allowed"}` 405
 				}
+				@jobs_pwa_manifest path /jobs/manifest.webmanifest
+				header @jobs_pwa_manifest {
+					Cache-Control "no-cache"
+					Content-Type "application/manifest+json; charset=utf-8"
+				}
+				@jobs_pwa_sw path /jobs/sw.js
+				header @jobs_pwa_sw {
+					Cache-Control "no-store"
+					Service-Worker-Allowed "/jobs/"
+				}
+				@jobs_pwa_icon path /jobs/icon-192.png /jobs/icon-512.png
+				header @jobs_pwa_icon Cache-Control "public, max-age=86400"
+				uri strip_prefix /jobs
+				root * /srv/jobs-pwa
+				file_server
 			}
 		}
 
 		# DSH Headless ジョブ進捗・Lease ライブビューア（Passkey 認証必須・読み取り専用）
+		# pc-bridge-mcp#125 の /jobs* 専用読み取りトークン（X-Jobs-Token）のみを注入し、
+		# /mcp 実行権限を持つフル権限 pc-bridge-token はゲートコンテナへマウント・注入しない。
 		@jobs_ui path /jobs /jobs/ /jobs/api /jobs/ci
 		handle @jobs_ui {
 			route {
 				request_header -X-Auth-Request-User
 				request_header -X-Auth-Request-Email
 				request_header -X-Bridge-Token
+				request_header -X-Jobs-Token
 				forward_auth 127.0.0.1:14181 {
 					import upstream_retry
 					uri /oauth2/auth
@@ -262,11 +281,17 @@
 						}
 					}
 				}
+				@jobs_ui_bad_method not method GET
+				handle @jobs_ui_bad_method {
+					header Allow "GET"
+					respond `{"error":"method not allowed"}` 405
+				}
 				@jobs_bare path /jobs
 				redir @jobs_bare /jobs/ 308
 				reverse_proxy {$PC_BRIDGE_UPSTREAM:127.0.0.1:8088} {
 					import upstream_retry
-					header_up X-Bridge-Token {file./etc/caddy/pc-bridge-token.txt}
+					header_up -X-Bridge-Token
+					header_up X-Jobs-Token {file./etc/caddy/pc-bridge-jobs-token.txt}
 				}
 			}
 		}
