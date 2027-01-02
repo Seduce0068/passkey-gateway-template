@@ -15,8 +15,6 @@ generated:
 status: proposed
 ---
 
-# Durable Object Tenant Isolation for memory-mcp
-
 ## Context
 
 `workers/memory-mcp/worker.js` は現在、単一のグローバル `env.MEMORY_TOKEN` による Bearer 認証と、
