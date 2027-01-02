@@ -19,7 +19,8 @@ status: proposed
 
 `workers/memory-mcp/worker.js` は現在、単一のグローバル `env.MEMORY_TOKEN` による Bearer 認証と、
 固定名の Durable Object `env.MEMORY.idFromName("graph")` を用いて知識グラフを永続化している。
-また `RateLimiter` のキーは `authfail:ip:<ip>` および `authed:ip:<ip>` の IP 単位で構成されている。
+また `RateLimiter` のキーは `authfail:ip:<ip>` / `authed:ip:<ip>`（`CF-Connecting-IP` 欠落時は
+`authfail:no-ip` / `authed:no-ip`）で構成されている。
 
 この構成は個人・単一チーム向けテンプレートとしては単純かつ安全だが、エンタープライズで複数組織・
 複数プロジェクトが同一 Worker を共用する場合、次のリスクが生じる。
@@ -28,16 +29,18 @@ status: proposed
 - 単一トークンの漏洩・誤配布が全プロジェクトの知識グラフへ波及する（blast radius が最大）。
 - 1 テナントの過剰リクエストが同一 IP 経由の他テナントのレート制限バケットを消費する。
 
-なお、`memory-mcp-template` と `passkey-gateway-template` の `workers/memory-mcp/worker.js` および
-`workers/mcp-gateway/worker.js` は同一実装であり、設計は両リポジトリで整合させる必要がある。
+なお、`memory-mcp-template` と `passkey-gateway-template` では、対応するファイル同士
+（両リポジトリの `workers/memory-mcp/worker.js` 同士、および `workers/mcp-gateway/worker.js` 同士）が
+バイト一致しており、設計は両リポジトリで整合させる必要がある。
 
 ## Decision 1: Durable Object 名前空間のスコープ形式
 
 `MemoryStore` Durable Object の名前は、検証済みの `tenant_id` と `project_id` から一意に決定する。
 
 - 論理キー形式: `graph:t:<tenant_id>:p:<project_id>`
-- 識別子の許容文字: `^[a-z0-9][a-z0-9._-]{0,63}$`（大文字・空白・`:`・`/`・`..` を拒否し、
-  区切り文字衝突とパストラバーサル風入力を防止する）
+- 識別子の許容文字: `^(?!.*\.\.)[a-z0-9][a-z0-9._-]{0,63}$`（最大 64 文字。
+  大文字・空白・`:`・`/`・連続ドット `..` を拒否し、区切り文字衝突とパストラバーサル風入力を防止する。
+  実装では regex に加えて `!id.includes("..")` 相当の明示チェックを併用してもよい）
 - `tenant_id` / `project_id` のいずれかが未設定または形式不正の場合は、既定値へフォールバックせず
   fail-closed（`401` または `403`）で拒否する。
 - DO 内部のストレージキーは `"graph"` を維持する。物理的な分離は DO インスタンス境界で担保する。
@@ -64,12 +67,12 @@ status: proposed
 既存の個人・単一チーム利用者への破壊的変更を避けるため、明示的なモード設定を導入する。
 
 - 環境変数 `TENANT_ISOLATION_MODE`:
-  - `"strict"`（エンタープライズ推奨・新規標準）: 検証済み `tenant_id` / `project_id` が必須。
+  - `"strict"`（既定値・エンタープライズ標準）: 検証済み `tenant_id` / `project_id` が必須。
     欠落・不正・不一致はすべて fail-closed で拒否する。
-  - `"legacy-single"`（既存単一利用互換）: 既存の `env.MEMORY_TOKEN` と
+  - `"legacy-single"`（明示オプトイン互換）: 既存の `env.MEMORY_TOKEN` と
     `idFromName("graph")` を使用する。`strict` モードとの混在運用は禁止する。
-- 未設定時の既定値は実装 PR の互換性設計で確定するが、ドキュメントおよびエンタープライズ向け
-  テンプレート設定では `"strict"` を明示する。
+- 既存デプロイを移行する期間のみ、運用者が明示的に `TENANT_ISOLATION_MODE="legacy-single"` を
+  設定できるものとする。未設定時は fail-closed の `"strict"` として扱う。
 - 既存 `"graph"` から `graph:t:<tenant_id>:p:<project_id>` への移行は自動コピーせず、
   明示的なワンショット移行手順（エクスポート → 対象 DO へインポート → 件数照合）を用意する。
 
@@ -78,8 +81,10 @@ status: proposed
 - 認証済みレート制限キー:
   - テナント単位バケット: `authed:t:<tenant_id>:p:<project_id>`
   - 必要に応じて IP 併用: `authed:t:<tenant_id>:p:<project_id>:ip:<ip>`
+    （`CF-Connecting-IP` 欠落時は `:no-ip` を付与する）
 - 未認証失敗レート制限キー:
-  - 認証前には信頼できる `tenant_id` が存在しないため、従来どおり `authfail:ip:<ip>`（IP 単位）を維持する。
+  - 認証前には信頼できる `tenant_id` が存在しないため、従来どおり `authfail:ip:<ip>`
+    （`CF-Connecting-IP` 欠落時は `authfail:no-ip`）を維持する。
 - 拒否ログ・監査ログ（`logReject`）:
   - `reason`、`has_ip`、`tenant_id`、`project_id`（検証済みの場合のみ）を構造化 JSON で記録する。
   - Bearer トークン平文や未検証の任意ヘッダ値はログ出力しない。
@@ -92,9 +97,11 @@ status: proposed
   相互に参照・上書きできないこと。
 - クライアントが別テナントの `X-Tenant-Id` / `X-Project-Id` を偽装して送った場合、
   `403` で拒否され別 DO が呼ばれないこと。
-- 不正文字（`:`・`/`・`..`・大文字・65 文字超）を含む識別子が fail-closed で拒否されること。
-- `legacy-single` モードでは既存の `MEMORY_TOKEN` + `idFromName("graph")` テストがすべて通過すること。
+- 不正文字（`:`・`/`・`..`・大文字・64 文字超／65 文字以上）を含む識別子が fail-closed で拒否されること。
+- `TENANT_ISOLATION_MODE` 未設定時は `"strict"` として動作し、`legacy-single` を明示した場合のみ
+  既存の `MEMORY_TOKEN` + `idFromName("graph")` テストがすべて通過すること。
 - 1 テナントの認証済みレート制限超過が他テナントの呼び出しに影響しないこと。
+- `CF-Connecting-IP` 欠落時の `authfail:no-ip` / `:no-ip` バケット分離が維持されること。
 
 ## Consequences
 
@@ -102,7 +109,7 @@ status: proposed
 
 - Durable Object のインスタンス境界により、テナント間・プロジェクト間のデータ漏洩を構造的に防止できる。
 - トークン漏洩時の影響範囲（blast radius）を単一テナント・プロジェクトに局所化できる。
-- `legacy-single` モードにより、既存の個人・単一チーム向けテンプレート利用を壊さない。
+- `legacy-single` 明示オプトインにより、既存の個人・単一チーム向けテンプレート利用を壊さずに移行できる。
 
 ### Trade-offs / Risks
 
